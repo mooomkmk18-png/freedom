@@ -1,0 +1,13 @@
+name: Build IPA
+on:
+  workflow_dispatch:
+jobs:
+  build:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: bash build_ipa.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: FFLauncher
+          path: FFLauncher.ipa
