@@ -15,9 +15,9 @@ cat > "$APP/Info.plist" <<'PLIST'
 <plist version="1.0">
 <dict>
   <key>CFBundleExecutable</key><string>FFLauncher</string>
-  <key>CFBundleIdentifier</key><string>com.ninenine.fflauncher</string>
-  <key>CFBundleName</key><string>FF Launcher</string>
-  <key>CFBundleDisplayName</key><string>FF Launcher</string>
+  <key>CFBundleIdentifier</key><string>com.j2k.freedom</string>
+  <key>CFBundleName</key><string>Freedom</string>
+  <key>CFBundleDisplayName</key><string>Freedom</string>
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>CFBundleShortVersionString</key><string>0.1</string>
   <key>CFBundleVersion</key><string>1</string>
