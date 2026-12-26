@@ -1,4 +1,4 @@
-// FF Launcher v0.1: finds levels in your own game files. No engine yet.
+// Freedom v0.1: finds levels in your own game files. No engine yet.
 import SwiftUI
 
 @main
@@ -58,7 +58,7 @@ struct LauncherView: View {
                 }
                 Section("Custom launch") {
                     if levels.isEmpty {
-                        Text("No levels yet. Copy your Scenes folder into FF Launcher using the Files app, then tap Rescan.")
+                        Text("No levels yet. Copy your Scenes folder into Freedom using the Files app, then tap Rescan.")
                     } else {
                         Picker("Level", selection: $selected) {
                             ForEach(levels) { Text($0.name).tag(Optional($0)) }
@@ -78,7 +78,7 @@ struct LauncherView: View {
                         .disabled(selected == nil)
                 }
             }
-            .navigationTitle("FF Launcher")
+            .navigationTitle("Freedom")
             .onAppear(perform: rescan)
             .sheet(item: $running) { run in
                 VStack(spacing: 16) {
