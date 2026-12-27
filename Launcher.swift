@@ -1,4 +1,4 @@
-// Freedom v0.5: textures and animated 3D characters from your own game files. No engine yet.
+// Freedom v0.6: walk around levels, view textures and animated characters, all from your own game files.
 // ZIP/TEX/PRM/ANM layout and skinning math follows the MIT-licensed decoders in github.com/kaustubhxd/ReFreedomFighters.
 import SwiftUI
 import SceneKit
@@ -49,6 +49,7 @@ struct LauncherView: View {
     @State private var levels: [Level] = []
     @State private var selected: Level?
     @State private var running: Run?
+    @State private var viewing: Level?
     @AppStorage("args") private var args = ""
     @AppStorage("showFPS") private var showFPS = true
 
@@ -68,11 +69,13 @@ struct LauncherView: View {
                         }
                         .pickerStyle(.navigationLink)
                     }
+                    Button("Textures and characters") { viewing = selected }
+                        .disabled(selected == nil)
                     Button("Rescan", action: rescan)
                 }
                 Section("Settings") {
                     Toggle("Show FPS", isOn: $showFPS)
-                    TextField("Launch args, e.g. -noaudio", text: $args)
+                    TextField("Launch args, e.g. -flyspeed 900", text: $args)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
                 }
@@ -83,10 +86,13 @@ struct LauncherView: View {
             }
             .navigationTitle("Freedom")
             .onAppear(perform: rescan)
-            .sheet(item: $running) { run in
+            .sheet(item: $viewing) { level in
+                TextureView(level: level) { viewing = nil }
+            }
+            .fullScreenCover(item: $running) { run in
                 // A normal start opens the first mission.
                 if let level = run.level ?? levels.first(where: { $0.name.uppercased().hasPrefix("FF-C01A") }) ?? levels.first {
-                    TextureView(level: level) { running = nil }
+                    WorldView(level: level) { running = nil }
                 }
             }
         }
@@ -174,7 +180,7 @@ func listTextures(_ tex: [UInt8]) throws -> [Texture] {
     return result.sorted { $0.name < $1.name }
 }
 
-func decodeTexture(_ tex: [UInt8], _ texture: Texture) throws -> CGImage {
+func decodeTexture(_ tex: [UInt8], _ texture: Texture, keepAlpha: Bool = false) throws -> CGImage {
     let o = texture.offset
     let type = String(decoding: try tex.bytes(o + 4, 4), as: UTF8.self)
     let height = try tex.u16(o + 16)
@@ -191,8 +197,11 @@ func decodeTexture(_ tex: [UInt8], _ texture: Texture) throws -> CGImage {
     case "ABGR":
         guard source.count >= rgba.count else { throw GameError("Texture data is too short.") }
         rgba = Array(source[0..<rgba.count])
+        if !keepAlpha {
+            for i in stride(from: 3, to: rgba.count, by: 4) { rgba[i] = 255 }
+        }
     case "1TXD", "3TXD":
-        try decodeDXT(source, width, height, dxt3: type == "3TXD", into: &rgba)
+        try decodeDXT(source, width, height, dxt3: type == "3TXD", keepAlpha: keepAlpha, into: &rgba)
     case "NLAP", "OLAP":
         for _ in 0..<mipCount {
             let mipSize = try tex.u32(p)
@@ -204,7 +213,7 @@ func decodeTexture(_ tex: [UInt8], _ texture: Texture) throws -> CGImage {
         for i in 0..<(width * height) {
             let c = Int(source[i]) * 4
             guard c + 3 < palette.count else { throw GameError("Bad palette index.") }
-            for k in 0..<3 { rgba[i * 4 + k] = palette[c + k] }
+            for k in 0..<(keepAlpha ? 4 : 3) { rgba[i * 4 + k] = palette[c + k] }
         }
     default:
         throw GameError("Unknown texture type \(type).")
@@ -213,13 +222,14 @@ func decodeTexture(_ tex: [UInt8], _ texture: Texture) throws -> CGImage {
     guard let provider = CGDataProvider(data: Data(rgba) as CFData),
           let image = CGImage(width: width, height: height, bitsPerComponent: 8, bitsPerPixel: 32,
                               bytesPerRow: width * 4, space: CGColorSpaceCreateDeviceRGB(),
-                              bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.noneSkipLast.rawValue),
+                              bitmapInfo: CGBitmapInfo(rawValue: (keepAlpha ? CGImageAlphaInfo.last : CGImageAlphaInfo.noneSkipLast).rawValue),
                               provider: provider, decode: nil, shouldInterpolate: true, intent: .defaultIntent)
     else { throw GameError("Could not make the image.") }
     return image
 }
 
-func decodeDXT(_ source: [UInt8], _ width: Int, _ height: Int, dxt3: Bool, into out: inout [UInt8]) throws {
+func decodeDXT(_ source: [UInt8], _ width: Int, _ height: Int, dxt3: Bool, keepAlpha: Bool,
+               into out: inout [UInt8]) throws {
     func color(_ c: Int) -> [Int] {
         let r = (c >> 11) & 31, g = (c >> 5) & 63, b = c & 31
         return [(r << 3) | (r >> 2), (g << 2) | (g >> 4), (b << 3) | (b >> 2)]
@@ -227,7 +237,8 @@ func decodeDXT(_ source: [UInt8], _ width: Int, _ height: Int, dxt3: Bool, into 
     var o = 0
     for blockY in 0..<((height + 3) / 4) {
         for blockX in 0..<((width + 3) / 4) {
-            if dxt3 { o += 8 }  // skip alpha, the preview is opaque
+            let alphaStart = o
+            if dxt3 { o += 8 }  // 4 bits of alpha per pixel
             let c0 = try source.u16(o), c1 = try source.u16(o + 2)
             let bits = try source.u32(o + 4)
             o += 8
@@ -248,6 +259,16 @@ func decodeDXT(_ source: [UInt8], _ width: Int, _ height: Int, dxt3: Bool, into 
                     let chosen = palette[(bits >> (2 * (py * 4 + px))) & 3]
                     let q = (y * width + x) * 4
                     for k in 0..<3 { out[q + k] = UInt8(chosen[k]) }
+                    if keepAlpha {
+                        let pixel = py * 4 + px
+                        if dxt3 {
+                            let pair = try source.number(alphaStart + pixel / 2, 1)
+                            let nibble = (pair >> (4 * (pixel % 2))) & 15
+                            out[q + 3] = UInt8(nibble * 17)
+                        } else if c0 <= c1, (bits >> (2 * pixel)) & 3 == 3 {
+                            out[q + 3] = 0  // DXT1's see-through colour
+                        }
+                    }
                 }
             }
         }
@@ -980,4 +1001,391 @@ func skinnedEntries(_ prm: [UInt8]) throws -> [Int] {
         i += 1
     }
     return found
+}
+
+
+// MARK: - Level world
+// GMS says where every object goes, PRM holds its triangles.
+
+struct LevelBatchKey: Hashable {
+    let texture: Int
+    let flags: Int
+    let alphaRef: Int
+}
+
+struct LevelBatch {
+    var vertices: [Float] = []  // 9 per vertex: position, UV, colour
+    var indices: [UInt32] = []
+}
+
+struct SpawnPoint: Identifiable {
+    let id: Int
+    let name: String
+    let position: SIMD3<Float>
+}
+
+final class LevelWorld {
+    let scene = SCNScene()
+    let camera = SCNNode()
+    var spawns: [SpawnPoint] = []
+    var triangles = 0
+}
+
+struct Placed {
+    let rotation: simd_float3x3
+    let position: SIMD3<Float>
+    let parent: Int
+    let kind: Int
+    let name: String
+    let mesh: Int
+}
+
+// The GMS object tree, with every transform already turned into world space.
+func placeObjects(_ gms: [UInt8], _ names: [UInt8]) throws -> [Placed] {
+    guard gms.count > 9, gms[8] == 0 else { throw GameError("Unknown scene file format.") }
+    let plain = try (Data(gms[9...]) as NSData).decompressed(using: .zlib)
+    let body = [UInt8](plain as Data)
+
+    let table = try body.u32(0)
+    let count = try body.u32(table)
+    guard count <= body.count / 8 else { throw GameError("Bad scene file.") }
+    var result: [Placed] = []
+    var stack: [Int] = []
+    var current = -1
+    for i in 0..<count {
+        let word = try body.u32(table + 4 + 8 * i)
+        for _ in 0..<(word >> 25) {
+            guard let up = stack.popLast() else { throw GameError("Bad scene tree.") }
+            current = up
+        }
+        let record = (word << 2) & 0x03fffffc
+        let m = try body.u32(record + 4)
+        let p = try body.u32(record + 8)
+        let c0 = try body.floats3(m + 24)
+        let c1 = try body.floats3(m + 12)
+        let c2 = try body.floats3(m)
+        var rotation = simd_float3x3(c0, c1, c2)
+        var position = try body.floats3(p)
+        if current >= 0 {
+            let parent = result[current]
+            position = parent.rotation * position + parent.position
+            rotation = parent.rotation * rotation
+        }
+        let nameOffset = try body.u32(record)
+        result.append(Placed(rotation: rotation, position: position, parent: current,
+                             kind: try body.u32(record + 0x10),
+                             name: names.text(nameOffset, limit: 64),
+                             mesh: try body.u32(record + 0x0c) & 0x01ffffff))
+        if word & 0x01000000 != 0 {
+            stack.append(current)
+            current = i
+        }
+    }
+    return result
+}
+
+// Adds one mesh entry to its batch. Returns false if it isn't a drawable static mesh.
+@discardableResult
+func addMesh(_ prm: [UInt8], _ entry: Int, _ object: Placed, _ textures: [Int: Texture],
+             _ brightness: Float, _ batches: inout [LevelBatchKey: LevelBatch]) throws -> Bool {
+    let slot = try prm.u32(entry + 0x04) & 0x7ff
+    // Untextured meshes are helper boxes; crosshairs are HUD pieces.
+    guard let texture = textures[slot], !texture.name.hasPrefix("Crosshair") else { return false }
+    let vertexCount = try prm.u16(entry + 0x0e)
+    let vertexStart = try prm.u32(entry + 0x14)
+    let indexStart = try prm.u32(entry + 0x3c)
+    let indexWords = try prm.u32(entry + 0x40)
+    guard vertexCount > 0, indexWords > 0, vertexStart + 36 * vertexCount <= prm.count,
+          indexStart + 2 * indexWords <= prm.count else { return false }
+
+    let end = indexStart + 2 * indexWords
+    var cursor = indexStart
+    let strips = try prm.u16(cursor)
+    cursor += 2
+    var local: [UInt32] = []
+    for _ in 0..<strips {
+        let length = try prm.u16(cursor)
+        cursor += 2
+        guard cursor + 2 * length <= end else { return false }
+        var strip: [Int] = []
+        strip.reserveCapacity(length)
+        for _ in 0..<length {
+            let index = try prm.u16(cursor)
+            guard index < vertexCount else { return false }
+            strip.append(index)
+            cursor += 2
+        }
+        for j in 0..<max(0, length - 2) {
+            let a = strip[j], b = strip[j + 1], c = strip[j + 2]
+            if a == b || b == c || a == c { continue }
+            local.append(UInt32(j % 2 == 1 ? b : a))
+            local.append(UInt32(j % 2 == 1 ? a : b))
+            local.append(UInt32(c))
+        }
+    }
+    if local.isEmpty { return false }
+
+    let key = LevelBatchKey(texture: slot, flags: try prm.u32(entry + 0x20), alphaRef: try prm.u32(entry + 0x44))
+    var batch = batches[key] ?? LevelBatch()
+    batches[key] = nil  // so the arrays are grown in place, not copied
+    let base = UInt32(batch.vertices.count / 9)
+    // The game's vertex colours are its baked lighting.
+    func light(_ byte: UInt8) -> Float { pow(Float(byte) / 255 * brightness, 2.2) }
+    let blended = key.flags & 0x402607 != 0
+    for i in 0..<vertexCount {
+        let o = vertexStart + 36 * i
+        let local3 = try prm.floats3(o)
+        let world = object.rotation * local3 + object.position
+        batch.vertices.append(world.x)
+        batch.vertices.append(world.y)
+        batch.vertices.append(-world.z)  // the game's Z points the other way
+        batch.vertices.append(try prm.float(o + 28))
+        batch.vertices.append(try prm.float(o + 32))
+        batch.vertices.append(light(prm[o + 26]))  // stored as blue, green, red, alpha
+        batch.vertices.append(light(prm[o + 25]))
+        batch.vertices.append(light(prm[o + 24]))
+        batch.vertices.append(blended ? Float(prm[o + 27]) / 255 : 1)
+    }
+    batch.indices.append(contentsOf: local.map { $0 + base })
+    batches[key] = batch
+    return true
+}
+
+func levelMaterial(_ key: LevelBatchKey, _ tex: [UInt8], _ texture: Texture) throws -> SCNMaterial {
+    let flags = key.flags
+    let blended = flags & 0x402607 != 0
+    let material = SCNMaterial()
+    material.lightingModel = .constant
+    material.isDoubleSided = true
+    material.diffuse.contents = try decodeTexture(tex, texture, keepAlpha: blended)
+    material.diffuse.wrapS = flags & 0x4000 != 0 ? .clamp : .repeat
+    material.diffuse.wrapT = flags & 0x8000 != 0 ? .clamp : .repeat
+    material.diffuse.mipFilter = .linear
+    if blended {
+        if flags & 0x2000 != 0 {
+            material.blendMode = .multiply  // shadows
+        } else if flags & 0x2 != 0, flags & 0x400 == 0 {
+            material.blendMode = .add  // glows
+        } else {
+            material.blendMode = .alpha
+        }
+        if key.alphaRef > 0, key.alphaRef < 256 {
+            let cut = Float(key.alphaRef) / 255
+            material.shaderModifiers = [.fragment: "if (_output.color.a < \(cut)) { discard_fragment(); }"]
+        }
+    }
+    if flags & 0x40000 != 0 { material.writesToDepthBuffer = false }
+    return material
+}
+
+func levelNode(_ batch: LevelBatch, _ material: SCNMaterial) -> SCNNode {
+    let data = batch.vertices.withUnsafeBufferPointer { Data(buffer: $0) }
+    let count = batch.vertices.count / 9
+    func source(_ kind: SCNGeometrySource.Semantic, _ parts: Int, _ offset: Int) -> SCNGeometrySource {
+        SCNGeometrySource(data: data, semantic: kind, vectorCount: count, usesFloatComponents: true,
+                          componentsPerVector: parts, bytesPerComponent: 4, dataOffset: offset * 4, dataStride: 36)
+    }
+    let element = SCNGeometryElement(data: batch.indices.withUnsafeBufferPointer { Data(buffer: $0) },
+                                     primitiveType: .triangles, primitiveCount: batch.indices.count / 3,
+                                     bytesPerIndex: 4)
+    let shape = SCNGeometry(sources: [source(.vertex, 3, 0), source(.texcoord, 2, 3), source(.color, 4, 5)],
+                            elements: [element])
+    shape.materials = [material]
+    return SCNNode(geometry: shape)
+}
+
+func buildWorld(_ url: URL, brightness: Float) throws -> LevelWorld {
+    let gms = try unzip(url, suffix: ".gms")
+    let names = try unzip(url, suffix: ".buf")
+    let prm = try unzip(url, suffix: ".prm")
+    let tex = try unzip(url, suffix: ".tex")
+    var textures: [Int: Texture] = [:]
+    for texture in try listTextures(tex) { textures[texture.id] = texture }
+
+    let objects = try placeObjects(gms, names)
+    // Object kinds that are scenery. The rest are triggers, particles, menus and so on.
+    let visible: Set<Int> = [0x200002, 0x200015, 0x2007f9, 0x2003e8]
+    var batches: [LevelBatchKey: LevelBatch] = [:]
+    let world = LevelWorld()
+
+    for (number, object) in objects.enumerated() {
+        if object.name == "HeroStartPos" {
+            let area = object.parent >= 0 ? objects[object.parent].name : "Start"
+            world.spawns.append(SpawnPoint(id: number, name: area,
+                position: SIMD3<Float>(object.position.x, object.position.y + 150, -object.position.z)))
+        }
+        // "BurnOut" meshes are the wrecked versions, stacked on the intact ones.
+        guard visible.contains(object.kind), !object.name.lowercased().contains("burnout") else { continue }
+        var entry = object.mesh
+        var seen = Set<Int>()
+        while entry > 0, entry + 0x7c <= prm.count, seen.insert(entry).inserted {
+            // 0x10100 is a skinned character; those need their skeleton.
+            if try prm.u32(entry) != 0x00010100 {
+                try addMesh(prm, entry, object, textures, brightness, &batches)
+            }
+            entry = try prm.u32(entry + 0x08) & 0x01ffffff
+        }
+    }
+
+    for (key, batch) in batches {
+        guard let texture = textures[key.texture], let material = try? levelMaterial(key, tex, texture) else { continue }
+        world.triangles += batch.indices.count / 3
+        world.scene.rootNode.addChildNode(levelNode(batch, material))
+    }
+    if world.triangles == 0 { throw GameError("Nothing to draw in this level.") }
+
+    world.spawns.sort { $0.name < $1.name }
+    if world.spawns.isEmpty { world.spawns = [SpawnPoint(id: 0, name: "Start", position: SIMD3<Float>(0, 200, 0))] }
+
+    let camera = SCNCamera()
+    camera.automaticallyAdjustsZRange = false
+    camera.zNear = 15
+    camera.zFar = 200000
+    camera.fieldOfView = 65
+    world.camera.camera = camera
+    world.scene.rootNode.addChildNode(world.camera)
+    world.scene.background.contents = UIColor(red: 0.65, green: 0.82, blue: 0.91, alpha: 1)
+    return world
+}
+
+// MARK: - Walking around
+
+// Moves the camera every frame. SceneKit calls this from its own render thread.
+final class Pilot: NSObject, SCNSceneRendererDelegate {
+    var flySpeed: Float = 600
+    var yaw: Float = 0
+    var pitch: Float = 0
+    var move = CGPoint.zero
+    private var lastTime: TimeInterval = 0
+
+    func renderer(_ renderer: SCNSceneRenderer, updateAtTime time: TimeInterval) {
+        let step = lastTime == 0 ? 0 : Float(min(0.1, time - lastTime))
+        lastTime = time
+        guard let camera = renderer.pointOfView else { return }
+        camera.eulerAngles = SCNVector3(pitch, yaw, 0)
+        let forward = SIMD3<Float>(-sin(yaw) * cos(pitch), sin(pitch), -cos(yaw) * cos(pitch))
+        let right = SIMD3<Float>(cos(yaw), 0, -sin(yaw))
+        let push: SIMD3<Float> = right * Float(move.x) - forward * Float(move.y)
+        camera.simdPosition += push * (flySpeed * step)
+    }
+}
+
+// Left half of the screen moves, right half looks. No collision yet, so you fly.
+final class FlyView: SCNView {
+    let pilot = Pilot()
+    private var moveTouch: UITouch?
+    private var moveStart = CGPoint.zero
+    private var lookTouch: UITouch?
+
+    override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
+        for touch in touches {
+            let point = touch.location(in: self)
+            if point.x < bounds.width / 2, moveTouch == nil {
+                moveTouch = touch
+                moveStart = point
+            } else if lookTouch == nil {
+                lookTouch = touch
+            }
+        }
+    }
+
+    override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent?) {
+        for touch in touches {
+            let point = touch.location(in: self)
+            if touch === moveTouch {
+                let x = max(-1, min(1, (point.x - moveStart.x) / 60))
+                let y = max(-1, min(1, (point.y - moveStart.y) / 60))
+                pilot.move = CGPoint(x: x, y: y)
+            } else if touch === lookTouch {
+                let before = touch.previousLocation(in: self)
+                pilot.yaw -= Float(point.x - before.x) * 0.006
+                pilot.pitch = max(-1.5, min(1.5, pilot.pitch - Float(point.y - before.y) * 0.006))
+            }
+        }
+    }
+
+    override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) { release(touches) }
+    override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) { release(touches) }
+
+    private func release(_ touches: Set<UITouch>) {
+        for touch in touches {
+            if touch === moveTouch {
+                moveTouch = nil
+                pilot.move = .zero
+            } else if touch === lookTouch {
+                lookTouch = nil
+            }
+        }
+    }
+}
+
+struct FlySceneView: UIViewRepresentable {
+    let world: LevelWorld
+    let showFPS: Bool
+    let flySpeed: Float
+
+    func makeUIView(context: Context) -> FlyView {
+        let view = FlyView(frame: .zero)
+        view.scene = world.scene
+        view.pointOfView = world.camera
+        view.isMultipleTouchEnabled = true
+        view.delegate = view.pilot
+        view.rendersContinuously = true
+        view.isPlaying = true
+        return view
+    }
+
+    func updateUIView(_ view: FlyView, context: Context) {
+        view.showsStatistics = showFPS
+        view.pilot.flySpeed = flySpeed
+    }
+}
+
+struct WorldView: View {
+    let level: Level
+    let close: () -> Void
+    @State private var world: LevelWorld?
+    @State private var message = "Loading level..."
+    @AppStorage("showFPS") private var showFPS = true
+    @AppStorage("args") private var args = ""
+
+    var body: some View {
+        ZStack(alignment: .top) {
+            Color.black.ignoresSafeArea()
+            if let world = world {
+                FlySceneView(world: world, showFPS: showFPS,
+                             flySpeed: Float(launchNumber("-flyspeed", in: args) ?? 600))
+                    .ignoresSafeArea()
+            } else {
+                Text(message).foregroundColor(.white).frame(maxHeight: .infinity).padding()
+            }
+            HStack {
+                Button("Back", action: close)
+                Spacer()
+                if let world = world {
+                    Menu("Teleport") {
+                        ForEach(world.spawns) { spawn in
+                            Button(spawn.name) { world.camera.simdPosition = spawn.position }
+                        }
+                    }
+                }
+            }
+            .buttonStyle(.borderedProminent)
+            .padding(.horizontal)
+        }
+        .task {
+            let url = level.url
+            let brightness = Float(launchNumber("-bright", in: args) ?? 1)
+            let built = await Task.detached(priority: .userInitiated) {
+                Result { try buildWorld(url, brightness: brightness) }
+            }.value
+            switch built {
+            case .success(let ready):
+                ready.camera.simdPosition = ready.spawns[0].position
+                world = ready
+            case .failure(let error):
+                message = error.localizedDescription
+            }
+        }
+    }
 }
