@@ -1,4 +1,4 @@
-// Freedom v0.7: walk around levels, view textures and animated characters, all from your own game files.
+// Freedom v0.8: walk around levels, view textures and animated characters, all from your own game files.
 // ZIP/TEX/PRM/ANM layout and skinning math follows the MIT-licensed decoders in github.com/kaustubhxd/ReFreedomFighters.
 import SwiftUI
 import SceneKit
@@ -1024,7 +1024,115 @@ struct SpawnPoint: Identifiable {
     let position: SIMD3<Float>
 }
 
+// MARK: - Collision
+
+// The level's triangles, sorted into a grid on the ground plane so only nearby ones get checked.
+final class Solid {
+    private struct Triangle {
+        let a: SIMD3<Float>
+        let b: SIMD3<Float>
+        let c: SIMD3<Float>
+        let isFloor: Bool  // flat enough to stand on
+    }
+
+    private var triangles: [Triangle] = []
+    private var cells: [Int: [Int32]] = [:]
+    private let cellSize: Float = 200
+    private(set) var lowest: Float = .greatestFiniteMagnitude
+
+    private func cell(_ value: Float) -> Int { Int((value / cellSize).rounded(.down)) }
+    private func key(_ x: Int, _ z: Int) -> Int { x &* 100_003 &+ z }
+
+    func add(_ a: SIMD3<Float>, _ b: SIMD3<Float>, _ c: SIMD3<Float>) {
+        let normal = simd_cross(b - a, c - a)
+        let length = simd_length(normal)
+        guard length > 0.001, length.isFinite else { return }
+        let low = simd_min(simd_min(a, b), c)
+        let high = simd_max(simd_max(a, b), c)
+        guard abs(low.x) < 100_000, abs(high.x) < 100_000, abs(low.z) < 100_000, abs(high.z) < 100_000 else { return }
+        let xs = cell(low.x)...cell(high.x)
+        let zs = cell(low.z)...cell(high.z)
+        guard xs.count * zs.count <= 400 else { return }  // backdrop pieces
+        let number = Int32(triangles.count)
+        triangles.append(Triangle(a: a, b: b, c: c, isFloor: abs(normal.y) / length > 0.7))
+        lowest = min(lowest, low.y)
+        for x in xs {
+            for z in zs { cells[key(x, z), default: []].append(number) }
+        }
+    }
+
+    private func forNearby(_ x: Float, _ z: Float, _ reach: Float, _ body: (Triangle) -> Void) {
+        for cx in cell(x - reach)...cell(x + reach) {
+            for cz in cell(z - reach)...cell(z + reach) {
+                for number in cells[key(cx, cz)] ?? [] { body(triangles[Int(number)]) }
+            }
+        }
+    }
+
+    // The highest floor under this spot that isn't above "top".
+    func floorHeight(_ x: Float, _ z: Float, below top: Float) -> Float? {
+        var best: Float?
+        // Five points, so thin cracks between pieces don't swallow you.
+        let points: [SIMD2<Float>] = [SIMD2(x, z), SIMD2(x + 15, z), SIMD2(x - 15, z), SIMD2(x, z + 15), SIMD2(x, z - 15)]
+        forNearby(x, z, 15) { t in
+            if !t.isFloor { return }
+            let d = (t.b.z - t.c.z) * (t.a.x - t.c.x) + (t.c.x - t.b.x) * (t.a.z - t.c.z)
+            if abs(d) < 0.000001 { return }
+            for p in points {
+                let u = ((t.b.z - t.c.z) * (p.x - t.c.x) + (t.c.x - t.b.x) * (p.y - t.c.z)) / d
+                let v = ((t.c.z - t.a.z) * (p.x - t.c.x) + (t.a.x - t.c.x) * (p.y - t.c.z)) / d
+                if u < -0.001 || v < -0.001 || u + v > 1.001 { continue }
+                let y = u * t.a.y + v * t.b.y + (1 - u - v) * t.c.y
+                if y <= top, y > (best ?? -Float.greatestFiniteMagnitude) { best = y }
+            }
+        }
+        return best
+    }
+
+    // Pushes a standing body sideways out of any wall it overlaps.
+    func pushOut(_ start: SIMD3<Float>) -> SIMD3<Float> {
+        var feet = start
+        let radius: Float = 30
+        forNearby(start.x, start.z, radius) { t in
+            if t.isFloor { return }
+            // Knee-high stays above stairs and kerbs; the other is the chest.
+            for height: Float in [80, 135] {
+                let p = feet + SIMD3<Float>(0, height, 0)
+                let away = p - closestPoint(p, t.a, t.b, t.c)
+                let distance = simd_length(away)
+                if distance >= radius { continue }
+                let flat = SIMD3<Float>(away.x, 0, away.z)
+                let flatLength = simd_length(flat)
+                if flatLength < 0.01 { continue }
+                feet += flat / flatLength * (radius - distance)
+            }
+        }
+        return feet
+    }
+}
+
+func closestPoint(_ p: SIMD3<Float>, _ a: SIMD3<Float>, _ b: SIMD3<Float>, _ c: SIMD3<Float>) -> SIMD3<Float> {
+    let ab = b - a, ac = c - a, ap = p - a
+    let d1 = simd_dot(ab, ap), d2 = simd_dot(ac, ap)
+    if d1 <= 0, d2 <= 0 { return a }
+    let bp = p - b
+    let d3 = simd_dot(ab, bp), d4 = simd_dot(ac, bp)
+    if d3 >= 0, d4 <= d3 { return b }
+    let vc: Float = d1 * d4 - d3 * d2
+    if vc <= 0, d1 >= 0, d3 <= 0 { return a + ab * (d1 / (d1 - d3)) }
+    let cp = p - c
+    let d5 = simd_dot(ab, cp), d6 = simd_dot(ac, cp)
+    if d6 >= 0, d5 <= d6 { return c }
+    let vb: Float = d5 * d2 - d1 * d6
+    if vb <= 0, d2 >= 0, d6 <= 0 { return a + ac * (d2 / (d2 - d6)) }
+    let va: Float = d3 * d6 - d5 * d4
+    if va <= 0, d4 - d3 >= 0, d5 - d6 >= 0 { return b + (c - b) * ((d4 - d3) / ((d4 - d3) + (d5 - d6))) }
+    let scale: Float = 1 / (va + vb + vc)
+    return a + ab * (vb * scale) + ac * (vc * scale)
+}
+
 final class LevelWorld {
+    let solid = Solid()
     let scene = SCNScene()
     let camera = SCNNode()
     var spawns: [SpawnPoint] = []
@@ -1096,7 +1204,7 @@ func placeObjects(_ gms: [UInt8], _ names: [UInt8]) throws -> [Placed] {
 // Adds one mesh entry to its batch. Returns false if it isn't a drawable static mesh.
 @discardableResult
 func addMesh(_ prm: [UInt8], _ entry: Int, _ object: Placed, _ textures: [Int: Texture],
-             _ brightness: Float, _ batches: inout [LevelBatchKey: LevelBatch]) throws -> Bool {
+             _ brightness: Float, _ batches: inout [LevelBatchKey: LevelBatch], _ solid: Solid) throws -> Bool {
     let slot = try prm.u32(entry + 0x04) & 0x7ff
     // Untextured meshes are helper boxes; crosshairs are HUD pieces.
     guard let texture = textures[slot], !texture.name.hasPrefix("Crosshair") else { return false }
@@ -1156,6 +1264,17 @@ func addMesh(_ prm: [UInt8], _ entry: Int, _ object: Placed, _ textures: [Int: T
         batch.vertices.append(blended ? Float(prm[o + 27]) / 255 : 1)
     }
     batch.indices.append(contentsOf: local.map { $0 + base })
+    // Shadows, glows and effects can be walked through; everything else is solid.
+    let glow = blended && key.flags & 0x2 != 0 && key.flags & 0x400 == 0
+    if key.flags & 0x62000 == 0, !glow {
+        func corner(_ index: UInt32) -> SIMD3<Float> {
+            let o = Int(index + base) * 9
+            return SIMD3<Float>(batch.vertices[o], batch.vertices[o + 1], batch.vertices[o + 2])
+        }
+        for i in stride(from: 0, to: local.count, by: 3) {
+            solid.add(corner(local[i]), corner(local[i + 1]), corner(local[i + 2]))
+        }
+    }
     batches[key] = batch
     return true
 }
@@ -1230,7 +1349,7 @@ func buildWorld(_ url: URL, brightness: Float) throws -> LevelWorld {
         while entry > 0, entry + 0x7c <= prm.count, seen.insert(entry).inserted {
             // 0x10100 is a skinned character; those need their skeleton.
             if try prm.u32(entry) != 0x00010100 {
-                try addMesh(prm, entry, object, textures, brightness, &batches)
+                try addMesh(prm, entry, object, textures, brightness, &batches, world.solid)
             }
             entry = try prm.u32(entry + 0x08) & 0x01ffffff
         }
@@ -1259,27 +1378,86 @@ func buildWorld(_ url: URL, brightness: Float) throws -> LevelWorld {
 
 // MARK: - Walking around
 
-// Moves the camera every frame. SceneKit calls this from its own render thread.
+// Moves the player every frame. SceneKit calls this from its own render thread.
 final class Pilot: NSObject, SCNSceneRendererDelegate {
+    var solid: Solid?
+    var flying = false
     var flySpeed: Float = 600
+    var walkSpeed: Float = 400
     var yaw: Float = 0
     var pitch: Float = 0
     var move = CGPoint.zero
+    private let eye: Float = 160
     private var lastTime: TimeInterval = 0
+    private var feet = SIMD3<Float>(0, 0, 0)
+    private var safe: SIMD3<Float>?  // the last place you stood
+    private var shown: SIMD3<Float>?  // where the camera was left last frame
+    private var fall: Float = 0
+    private var grounded = false
 
     func renderer(_ renderer: SCNSceneRenderer, updateAtTime time: TimeInterval) {
-        let step = lastTime == 0 ? 0 : Float(min(0.1, time - lastTime))
+        let step = lastTime == 0 ? 0 : Float(min(0.05, time - lastTime))
         lastTime = time
         guard let camera = renderer.pointOfView else { return }
         camera.eulerAngles = SCNVector3(pitch, yaw, 0)
-        let forward = SIMD3<Float>(-sin(yaw) * cos(pitch), sin(pitch), -cos(yaw) * cos(pitch))
         let right = SIMD3<Float>(cos(yaw), 0, -sin(yaw))
-        let push: SIMD3<Float> = right * Float(move.x) - forward * Float(move.y)
-        camera.simdPosition += push * (flySpeed * step)
+
+        // Something else moved the camera (start or Teleport), so begin from there.
+        if shown == nil || simd_distance(shown!, camera.simdPosition) > 1 {
+            feet = camera.simdPosition - SIMD3<Float>(0, eye, 0)
+            safe = nil
+            fall = 0
+            grounded = false
+        }
+
+        if flying || solid == nil {
+            let forward = SIMD3<Float>(-sin(yaw) * cos(pitch), sin(pitch), -cos(yaw) * cos(pitch))
+            let push: SIMD3<Float> = right * Float(move.x) - forward * Float(move.y)
+            camera.simdPosition += push * (flySpeed * step)
+            feet = camera.simdPosition - SIMD3<Float>(0, eye, 0)
+            fall = 0
+            grounded = false
+        } else if let solid = solid {
+            walk(solid, right, step)
+            // Ease the height so stairs don't jolt the view.
+            var height = camera.simdPosition.y
+            let target = feet.y + eye
+            height = abs(target - height) > 60 ? target : height + (target - height) * min(1, step * 15)
+            camera.simdPosition = SIMD3<Float>(feet.x, height, feet.z)
+        }
+        shown = camera.simdPosition
+    }
+
+    private func walk(_ solid: Solid, _ right: SIMD3<Float>, _ step: Float) {
+        let forward = SIMD3<Float>(-sin(yaw), 0, -cos(yaw))
+        let wish: SIMD3<Float> = right * Float(move.x) - forward * Float(move.y)
+        let travel: SIMD3<Float> = wish * (walkSpeed * step)
+        // Small hops, so a fast frame can't jump through a wall.
+        let hops = max(1, Int((simd_length(travel) / 12).rounded(.up)))
+        for _ in 0..<hops {
+            feet = solid.pushOut(feet + travel / Float(hops))
+        }
+        fall = max(-2500, fall - 1800 * step)
+        let next = feet.y + fall * step
+        if let ground = solid.floorHeight(feet.x, feet.z, below: feet.y + 45),
+           next <= ground || (grounded && fall <= 0 && ground >= feet.y - 45) {
+            feet.y = ground
+            fall = 0
+            grounded = true
+            safe = feet
+        } else {
+            feet.y = next
+            grounded = false
+        }
+        // Fell out of the world: go back.
+        if feet.y < solid.lowest - 500, let back = safe {
+            feet = back
+            fall = 0
+        }
     }
 }
 
-// Left half of the screen moves, right half looks. No collision yet, so you fly.
+// Left half of the screen moves, right half looks.
 final class FlyView: SCNView {
     let pilot = Pilot()
     private var moveTouch: UITouch?
@@ -1332,12 +1510,15 @@ struct FlySceneView: UIViewRepresentable {
     let world: LevelWorld
     let showFPS: Bool
     let flySpeed: Float
+    let walkSpeed: Float
+    let flying: Bool
 
     func makeUIView(context: Context) -> FlyView {
         let view = FlyView(frame: .zero)
         view.scene = world.scene
         view.pointOfView = world.camera
         view.isMultipleTouchEnabled = true
+        view.pilot.solid = world.solid
         view.delegate = view.pilot
         view.rendersContinuously = true
         view.isPlaying = true
@@ -1347,6 +1528,8 @@ struct FlySceneView: UIViewRepresentable {
     func updateUIView(_ view: FlyView, context: Context) {
         view.showsStatistics = showFPS
         view.pilot.flySpeed = flySpeed
+        view.pilot.walkSpeed = walkSpeed
+        view.pilot.flying = flying
     }
 }
 
@@ -1355,6 +1538,7 @@ struct WorldView: View {
     let close: () -> Void
     @State private var world: LevelWorld?
     @State private var message = "Loading level..."
+    @State private var flying = false
     @AppStorage("showFPS") private var showFPS = true
     @AppStorage("args") private var args = ""
 
@@ -1363,7 +1547,9 @@ struct WorldView: View {
             Color.black.ignoresSafeArea()
             if let world = world {
                 FlySceneView(world: world, showFPS: showFPS,
-                             flySpeed: Float(launchNumber("-flyspeed", in: args) ?? 600))
+                             flySpeed: Float(launchNumber("-flyspeed", in: args) ?? 600),
+                             walkSpeed: Float(launchNumber("-walkspeed", in: args) ?? 400),
+                             flying: flying)
                     .ignoresSafeArea()
             } else {
                 Text(message).foregroundColor(.white).frame(maxHeight: .infinity).padding()
@@ -1372,6 +1558,7 @@ struct WorldView: View {
                 Button("Back", action: close)
                 Spacer()
                 if let world = world {
+                    Button(flying ? "Walk" : "Fly") { flying.toggle() }
                     Menu("Teleport") {
                         ForEach(world.spawns) { spawn in
                             Button(spawn.name) { world.camera.simdPosition = spawn.position }
