@@ -1,7 +1,8 @@
-// Freedom v0.3: textures and standing 3D characters from your own game files. No engine yet.
-// ZIP/TEX/PRM layout follows the MIT-licensed decoders in github.com/kaustubhxd/ReFreedomFighters.
+// Freedom v0.4: textures and animated 3D characters from your own game files. No engine yet.
+// ZIP/TEX/PRM/ANM layout and skinning math follows the MIT-licensed decoders in github.com/kaustubhxd/ReFreedomFighters.
 import SwiftUI
 import SceneKit
+import simd
 
 @main
 struct FFLauncherApp: App {
@@ -287,19 +288,16 @@ struct TextureView: View {
         .task { load() }
         .onChange(of: selected) { _ in note = "" }
         .sheet(item: $model) { shown in
-            VStack {
-                SceneView(scene: shown.scene, pointOfView: shown.camera, options: [.allowsCameraControl])
-                Text("Drag to spin, pinch to zoom")
-                Button("Back") { model = nil }
-            }
-            .padding(.bottom)
+            ModelView(model: shown) { model = nil }
         }
     }
 
     private func showModel(_ texture: Texture) {
         do {
             let prm = try unzip(level.url, suffix: ".prm")
-            model = try buildModel(prm, texture: texture.id, image: try decodeTexture(tex, texture))
+            let image = try decodeTexture(tex, texture)
+            let anm = try? unzip(level.url, suffix: ".anm")  // without it the model just stands
+            model = try buildModel(prm, anm: anm, texture: texture.id, image: image)
             if model == nil { note = "No character uses this texture. Try a Hero or FreedomFighter one." }
         } catch {
             note = error.localizedDescription
@@ -333,53 +331,143 @@ struct TextureView: View {
 
 // MARK: - Character models
 
-struct CharacterModel: Identifiable {
-    let id = UUID()
-    let scene: SCNScene
-    let camera: SCNNode
+struct ModelView: View {
+    let model: CharacterModel
+    let close: () -> Void
+    @State private var clip = -1
+
+    var body: some View {
+        VStack(spacing: 8) {
+            SceneView(scene: model.scene, pointOfView: model.camera,
+                      options: [.allowsCameraControl, .rendersContinuously])
+            if model.clips.isEmpty {
+                Text("No animations found for this character.")
+            } else {
+                Picker("Animation", selection: $clip) {
+                    Text("Standing still").tag(-1)
+                    ForEach(model.clips.indices, id: \.self) { Text(model.clips[$0].name).tag($0) }
+                }
+                .pickerStyle(.menu)
+            }
+            Text("Drag to spin, pinch to zoom")
+            Button("Back", action: close)
+        }
+        .padding(.bottom)
+        .onAppear { if !model.clips.isEmpty { clip = 0 } }
+        .onChange(of: clip) { model.play($0) }
+    }
 }
 
 extension Array where Element == UInt8 {
     func float(_ offset: Int) throws -> Float {
         Float(bitPattern: UInt32(try u32(offset)))
     }
-}
-
-// Character parts are PRM entries that start with the type word 0x00010100.
-func skinnedEntries(_ prm: [UInt8]) throws -> [Int] {
-    var found: [Int] = []
-    var i = 0
-    while i + 0xa0 <= prm.count {
-        if prm[i] == 0, prm[i + 1] == 1, prm[i + 2] == 1, prm[i + 3] == 0 {
-            let bones = try prm.u32(i + 0x7c)
-            let remap = try prm.u32(i + 0x98)
-            let extra = try prm.u32(i + 0x88)
-            let vertexCount = try prm.u16(i + 0x0e)
-            let vertexStart = try prm.u32(i + 0x14)
-            let indexStart = try prm.u32(i + 0x3c)
-            let indexWords = try prm.u32(i + 0x40)
-            if bones > 0, bones <= 128, remap < 64, extra < prm.count, vertexCount > 0,
-               vertexStart + 52 * vertexCount <= prm.count, indexStart + 2 * indexWords <= prm.count {
-                found.append(i)
-            }
-        }
-        i += 1
+    func floats3(_ offset: Int) throws -> SIMD3<Float> {
+        let x = try float(offset)
+        let y = try float(offset + 4)
+        let z = try float(offset + 8)
+        return SIMD3<Float>(x, y, z)
     }
-    return found
+    func floats4(_ offset: Int) throws -> SIMD4<Float> {
+        let first = try floats3(offset)
+        let w = try float(offset + 12)
+        return SIMD4<Float>(first.x, first.y, first.z, w)
+    }
+    func text(_ offset: Int, limit: Int) -> String {
+        var end = offset
+        while end >= 0, end < count, end < offset + limit, self[end] != 0 { end += 1 }
+        guard offset >= 0, offset <= end else { return "" }
+        return String(decoding: self[offset..<end], as: UTF8.self)
+    }
 }
 
-// One part: positions and UVs (52 bytes per vertex) plus triangle strips.
-func partGeometry(_ prm: [UInt8], _ entry: Int) throws -> (SCNGeometry, [SCNVector3]) {
+struct Bone {
+    let name: String
+    let parent: Int
+    let q: SIMD4<Float>
+    let t: SIMD3<Float>
+    let restR: simd_float3x3
+    let restT: SIMD3<Float>
+}
+
+struct Part {
+    let points: [SIMD3<Float>]
+    let weights: [SIMD4<Float>]
+    let bones: [SIMD4<Int32>]
+    let uvs: SCNGeometrySource
+    let triangles: SCNGeometryElement
+    let node: SCNNode
+}
+
+func geometry(_ points: [SIMD3<Float>], _ uvs: SCNGeometrySource, _ triangles: SCNGeometryElement,
+              _ material: SCNMaterial) -> SCNGeometry {
+    // The game's Z points the other way.
+    let vertices = points.map { SCNVector3($0.x, $0.y, -$0.z) }
+    let result = SCNGeometry(sources: [SCNGeometrySource(vertices: vertices), uvs], elements: [triangles])
+    result.materials = [material]
+    return result
+}
+
+// MARK: Skeleton and skin
+
+func skeleton(_ prm: [UInt8], _ entry: Int) throws -> (bones: [Bone], rows: [UInt8]) {
+    let count = try prm.u32(entry + 0x7c)
+    let locals = try prm.u32(entry + 0x84)
+    let rests = try prm.u32(entry + 0x88)
+    let names = try prm.u32(entry + 0x90)
+    let map = try prm.u32(entry + 0x94)
+    let flip = simd_float3x3(rows: [SIMD3<Float>(0, 0, 1), SIMD3<Float>(0, 1, 0), SIMD3<Float>(1, 0, 0)])
+    var bones: [Bone] = []
+    for i in 0..<count {
+        let parentRaw = try prm.u32(names + 48 * i + 12)
+        let parent = Int(Int32(bitPattern: UInt32(parentRaw)))
+        guard parent < i else { throw GameError("Bad skeleton.") }
+        let g = rests + 48 * i
+        let row0 = try prm.floats3(g)
+        let row1 = try prm.floats3(g + 12)
+        let row2 = try prm.floats3(g + 24)
+        let stored = simd_float3x3(rows: [row0, row1, row2])
+        let q = try prm.floats4(locals + 28 * i)
+        let t = try prm.floats3(locals + 28 * i + 16)
+        let restT = try prm.floats3(g + 36)
+        bones.append(Bone(name: prm.text(names + 48 * i + 28, limit: 16), parent: parent,
+                          q: q, t: t, restR: stored.transpose * flip, restT: restT))
+    }
+    return (bones, try prm.bytes(map, 96))
+}
+
+// One part: 52 bytes per vertex (position, weights, bone picks, UV) plus triangle strips.
+func readPart(_ prm: [UInt8], _ entry: Int, boneCount: Int, material: SCNMaterial) throws -> Part {
+    var remap: [Int] = []
+    let runs = try prm.u32(entry + 0x98)
+    let table = try prm.u32(entry + 0x9c)
+    for i in 0..<runs {
+        let length = try prm.u32(table + 8 * i)
+        let start = try prm.u32(table + 8 * i + 4)
+        guard length <= 12 * boneCount, start <= 12 * boneCount else { throw GameError("Bad bone list.") }
+        for bone in (start / 12)..<((start + length) / 12) { remap.append(bone) }
+    }
+
     let vertexCount = try prm.u16(entry + 0x0e)
     let vertexStart = try prm.u32(entry + 0x14)
-    var points: [SCNVector3] = []
+    var points: [SIMD3<Float>] = []
+    var weights: [SIMD4<Float>] = []
+    var picks: [SIMD4<Int32>] = []
     var uvs: [CGPoint] = []
     for i in 0..<vertexCount {
         let o = vertexStart + 52 * i
-        let x = try prm.float(o)
-        let y = try prm.float(o + 4)
-        let z = try prm.float(o + 8)
-        points.append(SCNVector3(x, y, -z))  // the game's Z points the other way
+        points.append(try prm.floats3(o))
+        let w = try prm.floats3(o + 12)
+        let weight = SIMD4<Float>(w.x, w.y, w.z, 1 - w.x - w.y - w.z)
+        weights.append(weight)
+        let selectors = try prm.bytes(o + 24, 4)
+        var pick = SIMD4<Int32>(0, 0, 0, 0)
+        for k in 0..<4 where weight[k] != 0 {
+            let local = Int(selectors[k]) / 3
+            guard local < remap.count, remap[local] < boneCount else { throw GameError("Bad bone pick.") }
+            pick[k] = Int32(remap[local])
+        }
+        picks.append(pick)
         let u = try prm.float(o + 44)
         let v = try prm.float(o + 48)
         uvs.append(CGPoint(x: CGFloat(u), y: CGFloat(v)))
@@ -407,12 +495,330 @@ func partGeometry(_ prm: [UInt8], _ entry: Int) throws -> (SCNGeometry, [SCNVect
         }
     }
 
-    let geometry = SCNGeometry(sources: [SCNGeometrySource(vertices: points), SCNGeometrySource(textureCoordinates: uvs)],
-                               elements: [SCNGeometryElement(indices: indices, primitiveType: .triangles)])
-    return (geometry, points)
+    let uvSource = SCNGeometrySource(textureCoordinates: uvs)
+    let element = SCNGeometryElement(indices: indices, primitiveType: .triangles)
+    let node = SCNNode(geometry: geometry(points, uvSource, element, material))
+    return Part(points: points, weights: weights, bones: picks, uvs: uvSource, triangles: element, node: node)
 }
 
-func buildModel(_ prm: [UInt8], texture: Int, image: CGImage) throws -> CharacterModel? {
+// MARK: Animation file
+
+struct Track {
+    let row: Int
+    let sT: Int
+    let sQ: Int
+    let duration: Int
+    let flags: Int
+    let q: [Int]  // data, lookup, times
+    let t: [Int]
+}
+
+struct Clip {
+    let name: String
+    let fit: Int
+    let tracks: [Track]
+    let length: Int
+}
+
+func quaternionMatrix(_ q: SIMD4<Float>) -> simd_float3x3 {
+    let x = q.x, y = q.y, z = q.z, w = q.w
+    let n = x * x + y * y + z * z + w * w
+    let s: Float = n > 0 ? 2 / n : 0
+    let row0 = SIMD3<Float>(1 - s * (y * y + z * z), s * (x * y - w * z), s * (x * z + w * y))
+    let row1 = SIMD3<Float>(s * (x * y + w * z), 1 - s * (x * x + z * z), s * (y * z - w * x))
+    let row2 = SIMD3<Float>(s * (x * z - w * y), s * (y * z + w * x), 1 - s * (x * x + y * y))
+    return simd_float3x3(rows: [row0, row1, row2])
+}
+
+func quaternionMultiply(_ a: SIMD4<Float>, _ b: SIMD4<Float>) -> SIMD4<Float> {
+    let x: Float = a.w * b.x + a.x * b.w + a.y * b.z - a.z * b.y
+    let y: Float = a.w * b.y + a.y * b.w + a.z * b.x - a.x * b.z
+    let z: Float = a.w * b.z + a.z * b.w + a.x * b.y - a.y * b.x
+    let w: Float = a.w * b.w - a.x * b.x - a.y * b.y - a.z * b.z
+    return SIMD4<Float>(x, y, z, w)
+}
+
+func quaternionBlend(_ first: SIMD4<Float>, _ b: SIMD4<Float>, _ amount: Float) -> SIMD4<Float> {
+    var a = first
+    var d = simd_dot(a, b)
+    if d > 0.9 { return a + (b - a) * amount }
+    if d < 0 {
+        a = a * Float(-1)
+        d = -d
+    }
+    let angle = acos(min(1, d))
+    let sine = sin(angle)
+    if sine < 0.000001 { return a + (b - a) * amount }
+    return a * (sin((1 - amount) * angle) / sine) + b * (sin(amount * angle) / sine)
+}
+
+struct AnimationFile {
+    let d: [UInt8]
+    private var tags: [Int: Int] = [:]
+    private var payloads: [Int: Int] = [:]
+    private var groups: [Int] = []
+
+    init(_ data: [UInt8]) throws {
+        d = data
+        guard d.count > 16, d[0] == 0x4d, d[1] == 0x4e, d[2] == 0x41 else { throw GameError("Not an animation file.") }
+        var child = try firstChild(0)
+        let end = try d.u32(4) & 0x3fffffff
+        while let c = child, c < end {
+            let tag = try d.u32(c)
+            if tag == 10 { groups.append(c) }
+            if tags[tag] == nil {
+                tags[tag] = c
+                let flagged = try d.u32(c + 4) & 0xc0000000 != 0
+                let skip = try flagged ? d.u32(c + 8) : 8
+                payloads[tag] = c + skip
+            }
+            let length = try d.u32(c + 4) & 0x3fffffff
+            guard length >= 8 else { throw GameError("Bad animation file.") }
+            child = c + length
+        }
+    }
+
+    private func firstChild(_ h: Int) throws -> Int? {
+        let flags = try d.u32(h + 4)
+        if flags & 0x80000000 == 0 { return nil }
+        if flags & 0x40000000 == 0 { return h + 0x10 }
+        let extra = try d.u32(h + 0x10)
+        return h + 0x14 + 4 * extra
+    }
+
+    private func block(_ tag: Int) throws -> Int {
+        guard let offset = payloads[tag] else { throw GameError("Animation data is missing.") }
+        return offset
+    }
+
+    // Rows of {group, model entry, fitting offset}.
+    private func bindings() throws -> [(group: Int, entry: Int, fit: Int)] {
+        guard let header = tags[14], let start = payloads[14] else { return [] }
+        let size = try d.u32(header + 4) & 0x3fffffff
+        var result: [(group: Int, entry: Int, fit: Int)] = []
+        for i in 0..<max(0, (size - (start - header)) / 12) {
+            let o = start + 12 * i
+            result.append((group: try d.u32(o), entry: try d.u32(o + 4), fit: try d.u32(o + 8)))
+        }
+        return result
+    }
+
+    private func clips(group: Int, fit: Int, bones: [Bone], rows: [UInt8]) throws -> [Clip] {
+        guard group < groups.count, let sub = try firstChild(groups[group]) else { return [] }
+        let count = try d.u32(sub)
+        let flagged = try d.u32(sub + 4) & 0xc0000000 != 0
+        let skip = try flagged ? d.u32(sub + 8) : 8
+        let records = try block(5)
+        var result: [Clip] = []
+        for i in 0..<min(count, 500) {
+            let recordOffset = try d.u32(sub + skip + 4 * i)
+            let record = records + recordOffset
+            let listOffset = try d.u32(record + 0x80)
+            let list = records + listOffset
+            var tracks: [Track] = []
+            var length = 0
+            let trackCount = try d.u32(list)
+            for k in 0..<min(trackCount, 128) {
+                let trackOffset = try d.u32(list + 4 + 4 * k)
+                let t = records + trackOffset
+                let joints = try block(4)
+                let jointOffset = try d.u32(t)
+                let joint = joints + jointOffset
+                let id = Int(try d.bytes(joint, 1)[0])
+                if id >= rows.count { continue }
+                let row = Int(rows[id])
+                if row >= bones.count || bones[row].name != d.text(joint + 1, limit: 32) { continue }
+                let flags = try d.u16(t + 10)
+                var q: [Int] = []
+                var move: [Int] = []
+                if flags & 0x10 == 0 {
+                    for n in 0..<3 { q.append(try d.u32(t + 0x0c + 4 * n)) }
+                }
+                if flags & 0x08 == 0, flags & 0x04 != 0 {
+                    for n in 0..<3 { move.append(try d.u32(t + 0x18 + 4 * n)) }
+                }
+                let duration = try d.u16(t + 8)
+                length = max(length, duration)
+                tracks.append(Track(row: row, sT: try d.u16(t + 4), sQ: try d.u16(t + 6),
+                                    duration: duration, flags: flags, q: q, t: move))
+            }
+            if !tracks.isEmpty, length > 0 {
+                result.append(Clip(name: d.text(record, limit: 32), fit: fit, tracks: tracks, length: length))
+            }
+        }
+        return result
+    }
+
+    // Animations made for this model; if the level lists none, any that fit its bones.
+    func clips(for entry: Int, bones: [Bone], rows: [UInt8]) throws -> [Clip] {
+        var result: [Clip] = []
+        for binding in try bindings() where binding.entry == entry {
+            result += try clips(group: binding.group, fit: binding.fit, bones: bones, rows: rows)
+        }
+        if !result.isEmpty { return result }
+        for group in groups.indices {
+            let found = (try? clips(group: group, fit: 0, bones: bones, rows: rows)) ?? []
+            result += found.filter { $0.tracks.count > bones.count / 2 }
+            if result.count >= 200 { break }
+        }
+        return result
+    }
+
+    // Packed list of small numbers, most significant bit first.
+    private func look(_ offset: Int, _ index: Int) throws -> Int {
+        if index == 0 { return 0 }
+        let start = try block(6)
+        let base = start + offset
+        let width = Int(try d.bytes(base, 1)[0])
+        guard width > 0, width <= 24 else { throw GameError("Bad animation data.") }
+        let bit = (index - 1) * width
+        let b = try d.bytes(base + 1 + bit / 8, 3)
+        let value = (UInt32(b[0]) << 24) | (UInt32(b[1]) << 16) | (UInt32(b[2]) << 8)
+        return Int((value >> UInt32(32 - bit % 8 - width)) & ((UInt32(1) << UInt32(width)) - 1))
+    }
+
+    private func key(_ source: [Int], _ time: Float, _ duration: Int) throws -> (index: Int, blend: Float?) {
+        let k = try look(source[1], Int(time))
+        let start = try look(source[2], k)
+        if start == duration { return (k, nil) }
+        let next = try look(source[2], k + 1)
+        if next == start { return (k, nil) }
+        return (k, (time - Float(start)) / Float(next - start))
+    }
+
+    private func rotation(_ track: Track, _ data: Int, _ index: Int) throws -> SIMD4<Float> {
+        let start = try block(7)
+        let base = start + data
+        var q = SIMD4<Float>(0, 0, 0, 1)
+        if track.flags & 1 != 0 {
+            for n in 0..<4 {
+                let raw = try d.u16(base + 8 * index + 2 * n)
+                q[n] = Float(Int16(bitPattern: UInt16(raw))) / 32512
+            }
+        } else {
+            let raw = try d.bytes(base + 4 * index, 4)
+            for n in 0..<4 { q[n] = Float(Int8(bitPattern: raw[n])) / 127 }
+        }
+        return q
+    }
+
+    func sample(_ track: Track, fit: Int, time: Float, rest: Bone) throws -> (q: SIMD4<Float>, t: SIMD3<Float>) {
+        let now = max(0, min(Float(track.duration), time))
+        var move = rest.t
+        if track.flags & 0x08 != 0 {
+            let start = try block(11)
+            move = try d.floats3(start + 12 * track.sT)
+        } else if track.t.count == 3 {
+            let found = try key(track.t, now, track.duration)
+            let start = try block(8)
+            let base = start + track.t[0]
+            move = try d.floats3(base + 12 * found.index)
+            if let blend = found.blend {
+                let next = try d.floats3(base + 12 * (found.index + 1))
+                move += (next - move) * blend
+            }
+        }
+        var turn = rest.q
+        if track.flags & 0x10 != 0 {
+            let start = try block(13)
+            turn = try d.floats4(start + 16 * track.sQ)
+        } else if track.q.count == 3 {
+            let found = try key(track.q, now, track.duration)
+            turn = try rotation(track, track.q[0], found.index)
+            if let blend = found.blend {
+                turn = quaternionBlend(turn, try rotation(track, track.q[0], found.index + 1), blend)
+            }
+        }
+        if fit != 0, let fitting = payloads[15] {
+            let o = fitting + fit - 1 + 28 * track.row
+            turn = quaternionMultiply(turn, try d.floats4(o))
+            move += try d.floats3(o + 16)
+        }
+        return (turn, move)
+    }
+}
+
+// MARK: Model
+
+final class CharacterModel: Identifiable {
+    let scene = SCNScene()
+    let camera = SCNNode()
+    let clips: [Clip]
+    private let body: SCNNode
+    private let parts: [Part]
+    private let bones: [Bone]
+    private let animation: AnimationFile?
+    private let material: SCNMaterial
+
+    init(body: SCNNode, parts: [Part], bones: [Bone], animation: AnimationFile?, clips: [Clip], material: SCNMaterial) {
+        self.body = body
+        self.parts = parts
+        self.bones = bones
+        self.animation = animation
+        self.clips = clips
+        self.material = material
+    }
+
+    func play(_ index: Int) {
+        body.removeAllActions()
+        guard clips.indices.contains(index) else {
+            for part in parts { part.node.geometry = geometry(part.points, part.uvs, part.triangles, material) }
+            return
+        }
+        let clip = clips[index]
+        let speed: Float = 30  // ticks per second (a guess)
+        let action = SCNAction.customAction(duration: TimeInterval(Float(clip.length) / speed)) { [weak self] _, elapsed in
+            self?.pose(clip, time: Float(elapsed) * speed)
+        }
+        body.runAction(.repeatForever(action))
+    }
+
+    private func pose(_ clip: Clip, time: Float) {
+        guard let animation = animation else { return }
+        var turns = bones.map { $0.q }
+        var moves = bones.map { $0.t }
+        for track in clip.tracks {
+            guard let value = try? animation.sample(track, fit: clip.fit, time: time, rest: bones[track.row]) else { continue }
+            turns[track.row] = value.q
+            moves[track.row] = value.t
+        }
+
+        var rotations: [simd_float3x3] = []
+        var positions: [SIMD3<Float>] = []
+        var matrices: [simd_float3x3] = []
+        var offsets: [SIMD3<Float>] = []
+        for (i, bone) in bones.enumerated() {
+            var rotation = matrix_identity_float3x3
+            var position = SIMD3<Float>(0, 0, 0)
+            if bone.parent >= 0 {
+                rotation = rotations[bone.parent] * quaternionMatrix(turns[i])
+                position = rotations[bone.parent] * moves[i] + positions[bone.parent]
+            }
+            rotations.append(rotation)
+            positions.append(position)
+            let skin = rotation * bone.restR.transpose
+            matrices.append(skin)
+            offsets.append(position - skin * bone.restT)
+        }
+
+        for part in parts {
+            var posed = part.points
+            for v in 0..<posed.count {
+                var sum = SIMD3<Float>(0, 0, 0)
+                for k in 0..<4 {
+                    let weight = part.weights[v][k]
+                    if weight == 0 { continue }
+                    let bone = Int(part.bones[v][k])
+                    sum += (matrices[bone] * part.points[v] + offsets[bone]) * weight
+                }
+                posed[v] = sum
+            }
+            part.node.geometry = geometry(posed, part.uvs, part.triangles, material)
+        }
+    }
+}
+
+func buildModel(_ prm: [UInt8], anm: [UInt8]?, texture: Int, image: CGImage) throws -> CharacterModel? {
     let entries = try skinnedEntries(prm)
     let known = Set(entries)
     var linked = Set<Int>()
@@ -439,38 +845,69 @@ func buildModel(_ prm: [UInt8], texture: Int, image: CGImage) throws -> Characte
             bestSize = size
         }
     }
-    if best.isEmpty { return nil }
+    guard let head = best.first else { return nil }
 
+    let (bones, rows) = try skeleton(prm, head)
     let material = SCNMaterial()
     material.diffuse.contents = image
     material.lightingModel = .constant
     material.isDoubleSided = true
 
     let body = SCNNode()
-    var all: [SCNVector3] = []
+    var parts: [Part] = []
+    var all: [SIMD3<Float>] = []
     for entry in best {
         let materialID = try prm.u32(entry + 0x04) & 0x7ff
         if materialID != texture { continue }
-        let (geometry, points) = try partGeometry(prm, entry)
-        geometry.materials = [material]
-        body.addChildNode(SCNNode(geometry: geometry))
-        all += points
+        let part = try readPart(prm, entry, boneCount: bones.count, material: material)
+        body.addChildNode(part.node)
+        parts.append(part)
+        all += part.points
     }
 
-    let xs = all.map { $0.x }, ys = all.map { $0.y }, zs = all.map { $0.z }
+    let xs = all.map { $0.x }, ys = all.map { $0.y }, zs = all.map { -$0.z }
     let height = (ys.max() ?? 0) - (ys.min() ?? 0)
     body.position = SCNVector3(-((xs.min() ?? 0) + (xs.max() ?? 0)) / 2,
                                -((ys.min() ?? 0) + (ys.max() ?? 0)) / 2,
                                -((zs.min() ?? 0) + (zs.max() ?? 0)) / 2)
 
-    let camera = SCNNode()
-    camera.camera = SCNCamera()
-    camera.camera?.zFar = Double(height) * 20
-    camera.position = SCNVector3(0, 0, height * 2)
+    var animation: AnimationFile?
+    var clips: [Clip] = []
+    if let anm = anm, let file = try? AnimationFile(anm) {
+        animation = file
+        clips = (try? file.clips(for: head, bones: bones, rows: rows)) ?? []
+    }
 
-    let scene = SCNScene()
-    scene.background.contents = UIColor(white: 0.12, alpha: 1)
-    scene.rootNode.addChildNode(body)
-    scene.rootNode.addChildNode(camera)
-    return CharacterModel(scene: scene, camera: camera)
+    let model = CharacterModel(body: body, parts: parts, bones: bones, animation: animation,
+                               clips: clips, material: material)
+    model.camera.camera = SCNCamera()
+    model.camera.camera?.zFar = Double(height) * 20
+    model.camera.position = SCNVector3(0, 0, height * 2)
+    model.scene.background.contents = UIColor(white: 0.12, alpha: 1)
+    model.scene.rootNode.addChildNode(body)
+    model.scene.rootNode.addChildNode(model.camera)
+    return model
+}
+
+// Character parts are PRM entries that start with the type word 0x00010100.
+func skinnedEntries(_ prm: [UInt8]) throws -> [Int] {
+    var found: [Int] = []
+    var i = 0
+    while i + 0xa0 <= prm.count {
+        if prm[i] == 0, prm[i + 1] == 1, prm[i + 2] == 1, prm[i + 3] == 0 {
+            let bones = try prm.u32(i + 0x7c)
+            let remap = try prm.u32(i + 0x98)
+            let extra = try prm.u32(i + 0x88)
+            let vertexCount = try prm.u16(i + 0x0e)
+            let vertexStart = try prm.u32(i + 0x14)
+            let indexStart = try prm.u32(i + 0x3c)
+            let indexWords = try prm.u32(i + 0x40)
+            if bones > 0, bones <= 128, remap < 64, extra < prm.count, vertexCount > 0,
+               vertexStart + 52 * vertexCount <= prm.count, indexStart + 2 * indexWords <= prm.count {
+                found.append(i)
+            }
+        }
+        i += 1
+    }
+    return found
 }
