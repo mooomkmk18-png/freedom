@@ -1,4 +1,4 @@
-// Freedom v0.4: textures and animated 3D characters from your own game files. No engine yet.
+// Freedom v0.5: textures and animated 3D characters from your own game files. No engine yet.
 // ZIP/TEX/PRM/ANM layout and skinning math follows the MIT-licensed decoders in github.com/kaustubhxd/ReFreedomFighters.
 import SwiftUI
 import SceneKit
@@ -297,7 +297,7 @@ struct TextureView: View {
             let prm = try unzip(level.url, suffix: ".prm")
             let image = try decodeTexture(tex, texture)
             let anm = try? unzip(level.url, suffix: ".anm")  // without it the model just stands
-            model = try buildModel(prm, anm: anm, texture: texture.id, image: image)
+            model = try buildModel(prm, anm: anm, tex: tex, textures: textures, texture: texture.id, image: image)
             if model == nil { note = "No character uses this texture. Try a Hero or FreedomFighter one." }
         } catch {
             note = error.localizedDescription
@@ -331,15 +331,45 @@ struct TextureView: View {
 
 // MARK: - Character models
 
+// SwiftUI's SceneView can't show the FPS bar, so this wraps SceneKit's own view.
+struct GameSceneView: UIViewRepresentable {
+    let scene: SCNScene
+    let camera: SCNNode
+    let showFPS: Bool
+
+    func makeUIView(context: Context) -> SCNView {
+        let view = SCNView()
+        view.scene = scene
+        view.pointOfView = camera
+        view.allowsCameraControl = true
+        view.rendersContinuously = true
+        view.showsStatistics = showFPS
+        return view
+    }
+
+    func updateUIView(_ view: SCNView, context: Context) {
+        view.showsStatistics = showFPS
+    }
+}
+
+// "-animspeed 0.5" in the launch args sets the starting animation speed.
+func launchNumber(_ name: String, in args: String) -> Double? {
+    let words = args.split(separator: " ").map(String.init)
+    guard let i = words.firstIndex(of: name), i + 1 < words.count else { return nil }
+    return Double(words[i + 1])
+}
+
 struct ModelView: View {
     let model: CharacterModel
     let close: () -> Void
     @State private var clip = -1
+    @State private var speed = 1.0
+    @AppStorage("showFPS") private var showFPS = true
+    @AppStorage("args") private var args = ""
 
     var body: some View {
         VStack(spacing: 8) {
-            SceneView(scene: model.scene, pointOfView: model.camera,
-                      options: [.allowsCameraControl, .rendersContinuously])
+            GameSceneView(scene: model.scene, camera: model.camera, showFPS: showFPS)
             if model.clips.isEmpty {
                 Text("No animations found for this character.")
             } else {
@@ -348,13 +378,28 @@ struct ModelView: View {
                     ForEach(model.clips.indices, id: \.self) { Text(model.clips[$0].name).tag($0) }
                 }
                 .pickerStyle(.menu)
+                if model.clips.indices.contains(clip) {
+                    Text(model.clips[clip].timing).font(.footnote)
+                }
+                HStack {
+                    Text(String(format: "Speed %.2fx", speed)).monospacedDigit()
+                    Slider(value: $speed, in: 0.25...2, step: 0.25)
+                }
+                .padding(.horizontal)
+            }
+            if model.skipped > 0 {
+                Text("\(model.skipped) body parts couldn't load.").font(.footnote)
             }
             Text("Drag to spin, pinch to zoom")
             Button("Back", action: close)
         }
         .padding(.bottom)
-        .onAppear { if !model.clips.isEmpty { clip = 0 } }
-        .onChange(of: clip) { model.play($0) }
+        .onAppear {
+            speed = min(2, max(0.25, launchNumber("-animspeed", in: args) ?? 1))
+            if !model.clips.isEmpty { clip = 0 }
+        }
+        .onChange(of: clip) { model.play($0, speed: speed) }
+        .onChange(of: speed) { model.play(clip, speed: $0) }
     }
 }
 
@@ -396,6 +441,7 @@ struct Part {
     let bones: [SIMD4<Int32>]
     let uvs: SCNGeometrySource
     let triangles: SCNGeometryElement
+    let material: SCNMaterial
     let node: SCNNode
 }
 
@@ -498,7 +544,7 @@ func readPart(_ prm: [UInt8], _ entry: Int, boneCount: Int, material: SCNMateria
     let uvSource = SCNGeometrySource(textureCoordinates: uvs)
     let element = SCNGeometryElement(indices: indices, primitiveType: .triangles)
     let node = SCNNode(geometry: geometry(points, uvSource, element, material))
-    return Part(points: points, weights: weights, bones: picks, uvs: uvSource, triangles: element, node: node)
+    return Part(points: points, weights: weights, bones: picks, uvs: uvSource, triangles: element, material: material, node: node)
 }
 
 // MARK: Animation file
@@ -518,6 +564,10 @@ struct Clip {
     let fit: Int
     let tracks: [Track]
     let length: Int
+    let fps: Int?  // nil when the file has no sensible value
+
+    var ticksPerSecond: Float { Float(fps ?? 30) }
+    var timing: String { fps.map { "\($0) fps, from the game file" } ?? "30 fps (guess)" }
 }
 
 func quaternionMatrix(_ q: SIMD4<Float>) -> simd_float3x3 {
@@ -643,7 +693,9 @@ struct AnimationFile {
                                     duration: duration, flags: flags, q: q, t: move))
             }
             if !tracks.isEmpty, length > 0 {
-                result.append(Clip(name: d.text(record, limit: 32), fit: fit, tracks: tracks, length: length))
+                let stored = try d.u32(record + 0x6c)
+                result.append(Clip(name: d.text(record, limit: 32), fit: fit, tracks: tracks, length: length,
+                                   fps: (1...120).contains(stored) ? stored : nil))
             }
         }
         return result
@@ -744,31 +796,31 @@ final class CharacterModel: Identifiable {
     let scene = SCNScene()
     let camera = SCNNode()
     let clips: [Clip]
+    let skipped: Int
     private let body: SCNNode
     private let parts: [Part]
     private let bones: [Bone]
     private let animation: AnimationFile?
-    private let material: SCNMaterial
 
-    init(body: SCNNode, parts: [Part], bones: [Bone], animation: AnimationFile?, clips: [Clip], material: SCNMaterial) {
+    init(body: SCNNode, parts: [Part], bones: [Bone], animation: AnimationFile?, clips: [Clip], skipped: Int) {
         self.body = body
         self.parts = parts
         self.bones = bones
         self.animation = animation
         self.clips = clips
-        self.material = material
+        self.skipped = skipped
     }
 
-    func play(_ index: Int) {
+    func play(_ index: Int, speed: Double) {
         body.removeAllActions()
         guard clips.indices.contains(index) else {
-            for part in parts { part.node.geometry = geometry(part.points, part.uvs, part.triangles, material) }
+            for part in parts { part.node.geometry = geometry(part.points, part.uvs, part.triangles, part.material) }
             return
         }
         let clip = clips[index]
-        let speed: Float = 30  // ticks per second (a guess)
-        let action = SCNAction.customAction(duration: TimeInterval(Float(clip.length) / speed)) { [weak self] _, elapsed in
-            self?.pose(clip, time: Float(elapsed) * speed)
+        let rate: Float = clip.ticksPerSecond * Float(speed)
+        let action = SCNAction.customAction(duration: TimeInterval(Float(clip.length) / rate)) { [weak self] _, elapsed in
+            self?.pose(clip, time: Float(elapsed) * rate)
         }
         body.runAction(.repeatForever(action))
     }
@@ -813,12 +865,13 @@ final class CharacterModel: Identifiable {
                 }
                 posed[v] = sum
             }
-            part.node.geometry = geometry(posed, part.uvs, part.triangles, material)
+            part.node.geometry = geometry(posed, part.uvs, part.triangles, part.material)
         }
     }
 }
 
-func buildModel(_ prm: [UInt8], anm: [UInt8]?, texture: Int, image: CGImage) throws -> CharacterModel? {
+func buildModel(_ prm: [UInt8], anm: [UInt8]?, tex: [UInt8], textures: [Texture],
+                texture: Int, image: CGImage) throws -> CharacterModel? {
     let entries = try skinnedEntries(prm)
     let known = Set(entries)
     var linked = Set<Int>()
@@ -848,22 +901,39 @@ func buildModel(_ prm: [UInt8], anm: [UInt8]?, texture: Int, image: CGImage) thr
     guard let head = best.first else { return nil }
 
     let (bones, rows) = try skeleton(prm, head)
-    let material = SCNMaterial()
-    material.diffuse.contents = image
-    material.lightingModel = .constant
-    material.isDoubleSided = true
+    // Each part names its own texture; parts that share one share a material.
+    var materials: [Int: SCNMaterial] = [:]
+    func material(for id: Int) -> SCNMaterial {
+        if let ready = materials[id] { return ready }
+        let result = SCNMaterial()
+        result.lightingModel = .constant
+        result.isDoubleSided = true
+        if id == texture {
+            result.diffuse.contents = image
+        } else if let info = textures.first(where: { $0.id == id }), let other = try? decodeTexture(tex, info) {
+            result.diffuse.contents = other
+        } else {
+            result.diffuse.contents = UIColor.gray
+        }
+        materials[id] = result
+        return result
+    }
 
     let body = SCNNode()
     var parts: [Part] = []
     var all: [SIMD3<Float>] = []
+    var skipped = 0
     for entry in best {
         let materialID = try prm.u32(entry + 0x04) & 0x7ff
-        if materialID != texture { continue }
-        let part = try readPart(prm, entry, boneCount: bones.count, material: material)
+        guard let part = try? readPart(prm, entry, boneCount: bones.count, material: material(for: materialID)) else {
+            skipped += 1
+            continue
+        }
         body.addChildNode(part.node)
         parts.append(part)
         all += part.points
     }
+    if parts.isEmpty { throw GameError("This character's parts couldn't be read.") }
 
     let xs = all.map { $0.x }, ys = all.map { $0.y }, zs = all.map { -$0.z }
     let height = (ys.max() ?? 0) - (ys.min() ?? 0)
@@ -879,7 +949,7 @@ func buildModel(_ prm: [UInt8], anm: [UInt8]?, texture: Int, image: CGImage) thr
     }
 
     let model = CharacterModel(body: body, parts: parts, bones: bones, animation: animation,
-                               clips: clips, material: material)
+                               clips: clips, skipped: skipped)
     model.camera.camera = SCNCamera()
     model.camera.camera?.zFar = Double(height) * 20
     model.camera.position = SCNVector3(0, 0, height * 2)
