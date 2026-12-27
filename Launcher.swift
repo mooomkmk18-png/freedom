@@ -1,6 +1,7 @@
-// Freedom v0.2: finds levels and shows textures from your own game files. No engine yet.
-// ZIP/TEX layout follows the MIT-licensed decoders in github.com/kaustubhxd/ReFreedomFighters.
+// Freedom v0.3: textures and standing 3D characters from your own game files. No engine yet.
+// ZIP/TEX/PRM layout follows the MIT-licensed decoders in github.com/kaustubhxd/ReFreedomFighters.
 import SwiftUI
+import SceneKit
 
 @main
 struct FFLauncherApp: App {
@@ -36,7 +37,7 @@ func findLevels() -> [Level] {
     for case let url as URL in files {
         if url.pathExtension.lowercased() == "zip",
            url.path.lowercased().contains("/scenes/"),
-           url.deletingPathExtension().lastPathComponent.lowercased() != "loader" {
+           !["loader", "errormessages"].contains(url.deletingPathExtension().lastPathComponent.lowercased()) {
             levels.append(Level(url: url))
         }
     }
@@ -82,7 +83,8 @@ struct LauncherView: View {
             .navigationTitle("Freedom")
             .onAppear(perform: rescan)
             .sheet(item: $running) { run in
-                if let level = run.level ?? levels.first {
+                // A normal start opens the first mission.
+                if let level = run.level ?? levels.first(where: { $0.name.uppercased().hasPrefix("FF-C01A") }) ?? levels.first {
                     TextureView(level: level) { running = nil }
                 }
             }
@@ -261,6 +263,8 @@ struct TextureView: View {
     @State private var textures: [Texture] = []
     @State private var selected: Texture?
     @State private var message = "Loading..."
+    @State private var model: CharacterModel?
+    @State private var note = ""
 
     var body: some View {
         VStack(spacing: 12) {
@@ -271,6 +275,9 @@ struct TextureView: View {
                     ForEach(textures) { Text($0.name).tag(Optional($0)) }
                 }
                 .pickerStyle(.wheel)
+                Button("Show 3D Model") { showModel(selected) }
+                    .buttonStyle(.borderedProminent)
+                if !note.isEmpty { Text(note).font(.footnote) }
             } else {
                 Text(message)
             }
@@ -278,6 +285,25 @@ struct TextureView: View {
         }
         .padding()
         .task { load() }
+        .onChange(of: selected) { _ in note = "" }
+        .sheet(item: $model) { shown in
+            VStack {
+                SceneView(scene: shown.scene, pointOfView: shown.camera, options: [.allowsCameraControl])
+                Text("Drag to spin, pinch to zoom")
+                Button("Back") { model = nil }
+            }
+            .padding(.bottom)
+        }
+    }
+
+    private func showModel(_ texture: Texture) {
+        do {
+            let prm = try unzip(level.url, suffix: ".prm")
+            model = try buildModel(prm, texture: texture.id, image: try decodeTexture(tex, texture))
+            if model == nil { note = "No character uses this texture. Try a Hero or FreedomFighter one." }
+        } catch {
+            note = error.localizedDescription
+        }
     }
 
     @ViewBuilder
@@ -303,4 +329,148 @@ struct TextureView: View {
             message = error.localizedDescription
         }
     }
+}
+
+// MARK: - Character models
+
+struct CharacterModel: Identifiable {
+    let id = UUID()
+    let scene: SCNScene
+    let camera: SCNNode
+}
+
+extension Array where Element == UInt8 {
+    func float(_ offset: Int) throws -> Float {
+        Float(bitPattern: UInt32(try u32(offset)))
+    }
+}
+
+// Character parts are PRM entries that start with the type word 0x00010100.
+func skinnedEntries(_ prm: [UInt8]) throws -> [Int] {
+    var found: [Int] = []
+    var i = 0
+    while i + 0xa0 <= prm.count {
+        if prm[i] == 0, prm[i + 1] == 1, prm[i + 2] == 1, prm[i + 3] == 0 {
+            let bones = try prm.u32(i + 0x7c)
+            let remap = try prm.u32(i + 0x98)
+            let extra = try prm.u32(i + 0x88)
+            let vertexCount = try prm.u16(i + 0x0e)
+            let vertexStart = try prm.u32(i + 0x14)
+            let indexStart = try prm.u32(i + 0x3c)
+            let indexWords = try prm.u32(i + 0x40)
+            if bones > 0, bones <= 128, remap < 64, extra < prm.count, vertexCount > 0,
+               vertexStart + 52 * vertexCount <= prm.count, indexStart + 2 * indexWords <= prm.count {
+                found.append(i)
+            }
+        }
+        i += 1
+    }
+    return found
+}
+
+// One part: positions and UVs (52 bytes per vertex) plus triangle strips.
+func partGeometry(_ prm: [UInt8], _ entry: Int) throws -> (SCNGeometry, [SCNVector3]) {
+    let vertexCount = try prm.u16(entry + 0x0e)
+    let vertexStart = try prm.u32(entry + 0x14)
+    var points: [SCNVector3] = []
+    var uvs: [CGPoint] = []
+    for i in 0..<vertexCount {
+        let o = vertexStart + 52 * i
+        let x = try prm.float(o)
+        let y = try prm.float(o + 4)
+        let z = try prm.float(o + 8)
+        points.append(SCNVector3(x, y, -z))  // the game's Z points the other way
+        let u = try prm.float(o + 44)
+        let v = try prm.float(o + 48)
+        uvs.append(CGPoint(x: CGFloat(u), y: CGFloat(v)))
+    }
+
+    var cursor = try prm.u32(entry + 0x3c)
+    let strips = try prm.u16(cursor)
+    cursor += 2
+    var indices: [UInt16] = []
+    for _ in 0..<strips {
+        let length = try prm.u16(cursor)
+        cursor += 2
+        var strip: [Int] = []
+        for _ in 0..<length {
+            let index = try prm.u16(cursor)
+            guard index < vertexCount else { throw GameError("Bad triangle data.") }
+            strip.append(index)
+            cursor += 2
+        }
+        for j in 0..<max(0, length - 2) {
+            let a = strip[j], b = strip[j + 1], c = strip[j + 2]
+            if a == b || b == c || a == c { continue }
+            let triangle = j % 2 == 1 ? [b, a, c] : [a, b, c]
+            indices.append(contentsOf: triangle.map { UInt16($0) })
+        }
+    }
+
+    let geometry = SCNGeometry(sources: [SCNGeometrySource(vertices: points), SCNGeometrySource(textureCoordinates: uvs)],
+                               elements: [SCNGeometryElement(indices: indices, primitiveType: .triangles)])
+    return (geometry, points)
+}
+
+func buildModel(_ prm: [UInt8], texture: Int, image: CGImage) throws -> CharacterModel? {
+    let entries = try skinnedEntries(prm)
+    let known = Set(entries)
+    var linked = Set<Int>()
+    for entry in entries { linked.insert(try prm.u32(entry + 0x08)) }
+
+    // Each model is a chain of parts linked through offset 0x08.
+    var best: [Int] = []
+    var bestSize = 0
+    for head in entries where !linked.contains(head) {
+        var chain: [Int] = []
+        var entry = head
+        while known.contains(entry), !chain.contains(entry) {
+            chain.append(entry)
+            entry = try prm.u32(entry + 0x08)
+        }
+        var uses = false
+        var size = 0
+        for part in chain {
+            if try prm.u32(part + 0x04) & 0x7ff == texture { uses = true }
+            size += try prm.u16(part + 0x0e)
+        }
+        if uses, size > bestSize {
+            best = chain
+            bestSize = size
+        }
+    }
+    if best.isEmpty { return nil }
+
+    let material = SCNMaterial()
+    material.diffuse.contents = image
+    material.lightingModel = .constant
+    material.isDoubleSided = true
+
+    let body = SCNNode()
+    var all: [SCNVector3] = []
+    for entry in best {
+        let materialID = try prm.u32(entry + 0x04) & 0x7ff
+        if materialID != texture { continue }
+        let (geometry, points) = try partGeometry(prm, entry)
+        geometry.materials = [material]
+        body.addChildNode(SCNNode(geometry: geometry))
+        all += points
+    }
+
+    let xs = all.map { $0.x }, ys = all.map { $0.y }, zs = all.map { $0.z }
+    let height = (ys.max() ?? 0) - (ys.min() ?? 0)
+    body.position = SCNVector3(-((xs.min() ?? 0) + (xs.max() ?? 0)) / 2,
+                               -((ys.min() ?? 0) + (ys.max() ?? 0)) / 2,
+                               -((zs.min() ?? 0) + (zs.max() ?? 0)) / 2)
+
+    let camera = SCNNode()
+    camera.camera = SCNCamera()
+    camera.camera?.zFar = Double(height) * 20
+    camera.position = SCNVector3(0, 0, height * 2)
+
+    let scene = SCNScene()
+    scene.background.contents = UIColor(white: 0.12, alpha: 1)
+    scene.rootNode.addChildNode(body)
+    scene.rootNode.addChildNode(camera)
+    return CharacterModel(scene: scene, camera: camera)
 }
