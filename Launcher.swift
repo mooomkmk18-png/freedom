@@ -1,4 +1,4 @@
-// Freedom v0.6: walk around levels, view textures and animated characters, all from your own game files.
+// Freedom v0.7: walk around levels, view textures and animated characters, all from your own game files.
 // ZIP/TEX/PRM/ANM layout and skinning math follows the MIT-licensed decoders in github.com/kaustubhxd/ReFreedomFighters.
 import SwiftUI
 import SceneKit
@@ -1038,6 +1038,7 @@ struct Placed {
     let kind: Int
     let name: String
     let mesh: Int
+    let hidden: Bool  // the game doesn't show this when the level starts
 }
 
 // The GMS object tree, with every transform already turned into world space.
@@ -1072,10 +1073,18 @@ func placeObjects(_ gms: [UInt8], _ names: [UInt8]) throws -> [Placed] {
             rotation = parent.rotation * rotation
         }
         let nameOffset = try body.u32(record)
+        let name = names.text(nameOffset, limit: 64)
+        // HUD and map pieces, plus wrecked cars and buildings that sit inside the intact ones.
+        // Everything under a hidden object is hidden too.
+        let lower = name.lowercased()
+        let wreck = lower.contains("exploding") && (lower.contains("car") || lower.hasSuffix("_run"))
+        let parentHidden = current >= 0 && result[current].hidden
+        let hidden = parentHidden || wreck || lower.contains("osd") || lower.hasPrefix("blast_mark")
         result.append(Placed(rotation: rotation, position: position, parent: current,
                              kind: try body.u32(record + 0x10),
-                             name: names.text(nameOffset, limit: 64),
-                             mesh: try body.u32(record + 0x0c) & 0x01ffffff))
+                             name: name,
+                             mesh: try body.u32(record + 0x0c) & 0x01ffffff,
+                             hidden: hidden))
         if word & 0x01000000 != 0 {
             stack.append(current)
             current = i
@@ -1169,8 +1178,9 @@ func levelMaterial(_ key: LevelBatchKey, _ tex: [UInt8], _ texture: Texture) thr
         } else {
             material.blendMode = .alpha
         }
-        if key.alphaRef > 0, key.alphaRef < 256 {
-            let cut = Float(key.alphaRef) / 255
+        if material.blendMode == .alpha {
+            // Fully see-through pixels must not block whatever is behind them.
+            let cut = key.alphaRef > 0 && key.alphaRef < 256 ? Float(key.alphaRef) / 255 : 0.01
             material.shaderModifiers = [.fragment: "if (_output.color.a < \(cut)) { discard_fragment(); }"]
         }
     }
@@ -1214,8 +1224,7 @@ func buildWorld(_ url: URL, brightness: Float) throws -> LevelWorld {
             world.spawns.append(SpawnPoint(id: number, name: area,
                 position: SIMD3<Float>(object.position.x, object.position.y + 150, -object.position.z)))
         }
-        // "BurnOut" meshes are the wrecked versions, stacked on the intact ones.
-        guard visible.contains(object.kind), !object.name.lowercased().contains("burnout") else { continue }
+        guard visible.contains(object.kind), !object.hidden, !object.name.lowercased().contains("burnout") else { continue }
         var entry = object.mesh
         var seen = Set<Int>()
         while entry > 0, entry + 0x7c <= prm.count, seen.insert(entry).inserted {
