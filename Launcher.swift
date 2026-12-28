@@ -818,7 +818,7 @@ final class CharacterModel: Identifiable {
     let camera = SCNNode()
     let clips: [Clip]
     let skipped: Int
-    private let body: SCNNode
+    let body: SCNNode
     private let parts: [Part]
     private let bones: [Bone]
     private let animation: AnimationFile?
@@ -846,7 +846,7 @@ final class CharacterModel: Identifiable {
         body.runAction(.repeatForever(action))
     }
 
-    private func pose(_ clip: Clip, time: Float) {
+    func pose(_ clip: Clip, time: Float) {
         guard let animation = animation else { return }
         var turns = bones.map { $0.q }
         var moves = bones.map { $0.t }
@@ -920,6 +920,7 @@ func buildModel(_ prm: [UInt8], anm: [UInt8]?, tex: [UInt8], textures: [Texture]
         }
     }
     guard let head = best.first else { return nil }
+    best = try closeUpParts(prm, best)
 
     let (bones, rows) = try skeleton(prm, head)
     // Each part names its own texture; parts that share one share a material.
@@ -978,6 +979,109 @@ func buildModel(_ prm: [UInt8], anm: [UInt8]?, tex: [UInt8], textures: [Texture]
     model.scene.rootNode.addChildNode(body)
     model.scene.rootNode.addChildNode(model.camera)
     return model
+}
+
+// A character chain holds a close-up model and a far-away one. Offset 0x30 says which
+// distances each part is for, and bit 0x80 marks the close-up ones.
+func closeUpParts(_ prm: [UInt8], _ chain: [Int]) throws -> [Int] {
+    var near: [Int] = []
+    for entry in chain where try prm.u32(entry + 0x30) & 0x80 != 0 { near.append(entry) }
+    return near.isEmpty ? chain : near
+}
+
+// MARK: - Hero
+
+final class Hero {
+    private let model: CharacterModel
+    private let stand: Clip?
+    private let walk: Clip?
+    private let run: Clip?
+    private let fall: Clip?
+    private var playing = ""
+    private var time: Float = 0
+    var node: SCNNode { model.body }
+
+    init(_ model: CharacterModel) {
+        self.model = model
+        func find(_ name: String) -> Clip? {
+            model.clips.first { $0.name.caseInsensitiveCompare(name) == .orderedSame }
+        }
+        stand = find("Stand")
+        walk = find("Walk_Forward")
+        run = find("Run_Forward")
+        fall = find("Fall")
+    }
+
+    enum Motion { case stand, walk, run, fall }
+
+    func animate(_ motion: Motion, _ step: Float, speed: Float) {
+        let wanted: Clip?
+        switch motion {
+        case .stand: wanted = stand
+        case .walk: wanted = walk
+        case .run: wanted = run
+        case .fall: wanted = fall
+        }
+        guard let clip = wanted else { return }
+        if clip.name != playing {
+            playing = clip.name
+            time = 0
+        }
+        time = (time + step * clip.ticksPerSecond * speed).truncatingRemainder(dividingBy: Float(clip.length))
+        model.pose(clip, time: time)
+    }
+}
+
+// The skinned mesh hanging under the object called "Hero".
+func buildHero(_ prm: [UInt8], _ anm: [UInt8], _ tex: [UInt8], _ textures: [Int: Texture],
+               _ objects: [Placed]) throws -> Hero? {
+    var head: Int?
+    for object in objects where object.parent >= 0 && object.mesh > 0 && object.mesh + 0xa0 <= prm.count {
+        let parent = objects[object.parent]
+        if parent.name == "Hero", parent.kind == 0x100001, !parent.hidden,
+           try prm.u32(object.mesh) == 0x00010100 {
+            head = object.mesh
+            break
+        }
+    }
+    guard let first = head else { return nil }
+
+    var chain: [Int] = []
+    var entry = first
+    while entry > 0, entry + 0xa0 <= prm.count, !chain.contains(entry), try prm.u32(entry) == 0x00010100 {
+        chain.append(entry)
+        entry = try prm.u32(entry + 0x08) & 0x01ffffff
+    }
+
+    let (bones, rows) = try skeleton(prm, first)
+    let body = SCNNode()
+    var parts: [Part] = []
+    var materials: [Int: SCNMaterial] = [:]
+    for part in try closeUpParts(prm, chain) {
+        let id = try prm.u32(part + 0x04) & 0x7ff
+        let material = materials[id] ?? SCNMaterial()
+        if materials[id] == nil {
+            material.lightingModel = .constant
+            material.isDoubleSided = true
+            if let info = textures[id], let image = try? decodeTexture(tex, info) {
+                material.diffuse.contents = image
+            } else {
+                material.diffuse.contents = UIColor.gray
+            }
+            // The level's light is baked in, so dim him a bit to match.
+            material.multiply.contents = UIColor(white: 0.8, alpha: 1)
+            materials[id] = material
+        }
+        let built = try readPart(prm, part, boneCount: bones.count, material: material)
+        body.addChildNode(built.node)
+        parts.append(built)
+    }
+    if parts.isEmpty { return nil }
+
+    let animation = try AnimationFile(anm)
+    let clips = try animation.clips(for: first, bones: bones, rows: rows)
+    return Hero(CharacterModel(body: body, parts: parts, bones: bones, animation: animation,
+                               clips: clips, skipped: 0))
 }
 
 // Character parts are PRM entries that start with the type word 0x00010100.
@@ -1117,6 +1221,28 @@ final class Solid {
         return best
     }
 
+    // How far along the line from "start" to "end" you get before hitting something (0 to 1).
+    func reach(_ start: SIMD3<Float>, _ end: SIMD3<Float>) -> Float {
+        let line = end - start
+        let middle = (start + end) / 2
+        var nearest: Float = 1
+        forNearby(middle.x, middle.z, max(abs(line.x), abs(line.z)) / 2 + 1) { t in
+            let ab = t.b - t.a, ac = t.c - t.a
+            let p = simd_cross(line, ac)
+            let d = simd_dot(ab, p)
+            if abs(d) < 0.000001 { return }
+            let s = start - t.a
+            let u = simd_dot(s, p) / d
+            if u < 0 || u > 1 { return }
+            let q = simd_cross(s, ab)
+            let v = simd_dot(line, q) / d
+            if v < 0 || u + v > 1 { return }
+            let hit = simd_dot(ac, q) / d
+            if hit > 0, hit < nearest { nearest = hit }
+        }
+        return nearest
+    }
+
     // Pushes a standing body sideways out of any wall it overlaps.
     func pushOut(_ start: SIMD3<Float>) -> SIMD3<Float> {
         var feet = start
@@ -1165,6 +1291,7 @@ final class LevelWorld {
     let camera = SCNNode()
     var spawns: [SpawnPoint] = []
     var triangles = 0
+    var hero: Hero?
 }
 
 struct Placed {
@@ -1425,6 +1552,13 @@ func buildWorld(_ url: URL, brightness: Float) throws -> LevelWorld {
     camera.zNear = 15
     camera.zFar = 200000
     camera.fieldOfView = 65
+    // Chris is optional: a level without him still loads.
+    if let anm = try? unzip(url, suffix: ".anm"),
+       let hero = try? buildHero(prm, anm, tex, textures, objects) {
+        world.hero = hero
+        hero.node.isHidden = true
+        world.scene.rootNode.addChildNode(hero.node)
+    }
     world.camera.camera = camera
     world.scene.rootNode.addChildNode(world.camera)
     world.scene.background.contents = UIColor(red: 0.65, green: 0.82, blue: 0.91, alpha: 1)
@@ -1436,6 +1570,8 @@ func buildWorld(_ url: URL, brightness: Float) throws -> LevelWorld {
 // Moves the player every frame. SceneKit calls this from its own render thread.
 final class Pilot: NSObject, SCNSceneRendererDelegate {
     var solid: Solid?
+    var hero: Hero?
+    var thirdPerson = true
     var flying = false
     var flySpeed: Float = 600
     var walkSpeed: Float = 400
@@ -1449,6 +1585,8 @@ final class Pilot: NSObject, SCNSceneRendererDelegate {
     private var shown: SIMD3<Float>?  // where the camera was left last frame
     private var fall: Float = 0
     private var grounded = false
+    private var smoothY: Float = 0  // eased height, so stairs don't jolt the view
+    private var heading: Float = 0  // which way Chris faces
 
     func renderer(_ renderer: SCNSceneRenderer, updateAtTime time: TimeInterval) {
         let step = lastTime == 0 ? 0 : Float(min(0.05, time - lastTime))
@@ -1456,6 +1594,7 @@ final class Pilot: NSObject, SCNSceneRendererDelegate {
         guard let camera = renderer.pointOfView else { return }
         camera.eulerAngles = SCNVector3(pitch, yaw, 0)
         let right = SIMD3<Float>(cos(yaw), 0, -sin(yaw))
+        let look = SIMD3<Float>(-sin(yaw) * cos(pitch), sin(pitch), -cos(yaw) * cos(pitch))
 
         // Something else moved the camera (start or Teleport), so begin from there.
         if shown == nil || simd_distance(shown!, camera.simdPosition) > 1 {
@@ -1463,30 +1602,66 @@ final class Pilot: NSObject, SCNSceneRendererDelegate {
             safe = nil
             fall = 0
             grounded = false
+            smoothY = feet.y
+            heading = yaw + Float.pi
         }
 
         if flying || solid == nil {
-            let forward = SIMD3<Float>(-sin(yaw) * cos(pitch), sin(pitch), -cos(yaw) * cos(pitch))
-            let push: SIMD3<Float> = right * Float(move.x) - forward * Float(move.y)
+            let push: SIMD3<Float> = right * Float(move.x) - look * Float(move.y)
             camera.simdPosition += push * (flySpeed * step)
             feet = camera.simdPosition - SIMD3<Float>(0, eye, 0)
             fall = 0
             grounded = false
+            smoothY = feet.y
+            hero?.node.isHidden = true
         } else if let solid = solid {
-            walk(solid, right, step)
-            // Ease the height so stairs don't jolt the view.
-            var height = camera.simdPosition.y
-            let target = feet.y + eye
-            height = abs(target - height) > 60 ? target : height + (target - height) * min(1, step * 15)
-            camera.simdPosition = SIMD3<Float>(feet.x, height, feet.z)
+            // A light push on the stick walks, a full push runs.
+            let push = min(1, Float(hypot(move.x, move.y)))
+            var speed: Float = 0
+            if push > 0.85 { speed = walkSpeed } else if push > 0.1 { speed = 160 }
+            let forward = SIMD3<Float>(-sin(yaw), 0, -cos(yaw))
+            var direction = SIMD3<Float>(0, 0, 0)
+            if speed > 0 {
+                direction = simd_normalize(right * Float(move.x) - forward * Float(move.y))
+            }
+            walk(solid, direction * speed, step)
+
+            smoothY = abs(feet.y - smoothY) > 60 ? feet.y : smoothY + (feet.y - smoothY) * min(1, step * 15)
+            let head = SIMD3<Float>(feet.x, smoothY + eye, feet.z)
+            var place = head
+            var seeHero = false
+            if thirdPerson, let hero = hero {
+                // Behind him and over the right shoulder, pulled in if a wall is in the way.
+                let wanted = head + right * 35 - look * 260
+                let length = simd_distance(head, wanted)
+                let open = max(0, solid.reach(head, wanted) * length - 20)
+                place = head + (wanted - head) * (open / length)
+                seeHero = open > 70
+
+                if speed > 0 {
+                    let turn = atan2(direction.x, direction.z) - heading
+                    heading += atan2(sin(turn), cos(turn)) * min(1, step * 12)
+                }
+                hero.node.simdPosition = SIMD3<Float>(feet.x, smoothY, feet.z)
+                hero.node.simdEulerAngles = SIMD3<Float>(0, heading, 0)
+                if !grounded && fall < -500 {
+                    hero.animate(.fall, step, speed: 1)
+                } else if speed > 160 {
+                    hero.animate(.run, step, speed: speed / 400)
+                } else if speed > 0 {
+                    hero.animate(.walk, step, speed: 1)
+                } else {
+                    hero.animate(.stand, step, speed: 1)
+                }
+            }
+            hero?.node.isHidden = !seeHero
+            camera.simdPosition = place
         }
         shown = camera.simdPosition
     }
 
-    private func walk(_ solid: Solid, _ right: SIMD3<Float>, _ step: Float) {
-        let forward = SIMD3<Float>(-sin(yaw), 0, -cos(yaw))
-        let wish: SIMD3<Float> = right * Float(move.x) - forward * Float(move.y)
-        let travel: SIMD3<Float> = wish * (walkSpeed * step)
+    private func walk(_ solid: Solid, _ velocity: SIMD3<Float>, _ step: Float) {
+        let travel: SIMD3<Float> = velocity * step
         // Small hops, so a fast frame can't jump through a wall.
         let hops = max(1, Int((simd_length(travel) / 12).rounded(.up)))
         for _ in 0..<hops {
@@ -1567,6 +1742,7 @@ struct FlySceneView: UIViewRepresentable {
     let flySpeed: Float
     let walkSpeed: Float
     let flying: Bool
+    let thirdPerson: Bool
 
     func makeUIView(context: Context) -> FlyView {
         let view = FlyView(frame: .zero)
@@ -1574,6 +1750,7 @@ struct FlySceneView: UIViewRepresentable {
         view.pointOfView = world.camera
         view.isMultipleTouchEnabled = true
         view.pilot.solid = world.solid
+        view.pilot.hero = world.hero
         view.delegate = view.pilot
         view.rendersContinuously = true
         view.isPlaying = true
@@ -1585,6 +1762,7 @@ struct FlySceneView: UIViewRepresentable {
         view.pilot.flySpeed = flySpeed
         view.pilot.walkSpeed = walkSpeed
         view.pilot.flying = flying
+        view.pilot.thirdPerson = thirdPerson
     }
 }
 
@@ -1594,6 +1772,7 @@ struct WorldView: View {
     @State private var world: LevelWorld?
     @State private var message = "Loading level..."
     @State private var flying = false
+    @State private var thirdPerson = true
     @AppStorage("showFPS") private var showFPS = true
     @AppStorage("args") private var args = ""
 
@@ -1604,7 +1783,7 @@ struct WorldView: View {
                 FlySceneView(world: world, showFPS: showFPS,
                              flySpeed: Float(launchNumber("-flyspeed", in: args) ?? 600),
                              walkSpeed: Float(launchNumber("-walkspeed", in: args) ?? 400),
-                             flying: flying)
+                             flying: flying, thirdPerson: thirdPerson)
                     .ignoresSafeArea()
             } else {
                 Text(message).foregroundColor(.white).frame(maxHeight: .infinity).padding()
@@ -1613,6 +1792,9 @@ struct WorldView: View {
                 Button("Back", action: close)
                 Spacer()
                 if let world = world {
+                    if world.hero != nil {
+                        Button(thirdPerson ? "1st person" : "3rd person") { thirdPerson.toggle() }
+                    }
                     Button(flying ? "Walk" : "Fly") { flying.toggle() }
                     Menu("Teleport") {
                         ForEach(world.spawns) { spawn in
