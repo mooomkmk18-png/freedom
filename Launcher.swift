@@ -2,6 +2,7 @@
 // ZIP/TEX/PRM/ANM layout and skinning math follows the MIT-licensed decoders in github.com/kaustubhxd/ReFreedomFighters.
 import SwiftUI
 import SceneKit
+import GameController
 import simd
 
 @main
@@ -997,6 +998,10 @@ final class Hero {
     private let walk: Clip?
     private let run: Clip?
     private let fall: Clip?
+    private let jump: Clip?
+    private let sneak: Clip?
+    private let sneakWalk: Clip?
+    private let sneakRun: Clip?
     private var playing = ""
     private var time: Float = 0
     var node: SCNNode { model.body }
@@ -1010,9 +1015,13 @@ final class Hero {
         walk = find("Walk_Forward")
         run = find("Run_Forward")
         fall = find("Fall")
+        jump = find("Jump")
+        sneak = find("Sneak_Stand")
+        sneakWalk = find("Sneak_Walk_Forward")
+        sneakRun = find("Sneak_Run_Forward")
     }
 
-    enum Motion { case stand, walk, run, fall }
+    enum Motion { case stand, walk, run, fall, jump, sneak, sneakWalk, sneakRun }
 
     func animate(_ motion: Motion, _ step: Float, speed: Float) {
         let wanted: Clip?
@@ -1021,13 +1030,19 @@ final class Hero {
         case .walk: wanted = walk
         case .run: wanted = run
         case .fall: wanted = fall
+        case .jump: wanted = jump
+        case .sneak: wanted = sneak
+        case .sneakWalk: wanted = sneakWalk
+        case .sneakRun: wanted = sneakRun
         }
         guard let clip = wanted else { return }
         if clip.name != playing {
             playing = clip.name
             time = 0
         }
-        time = (time + step * clip.ticksPerSecond * speed).truncatingRemainder(dividingBy: Float(clip.length))
+        time += step * clip.ticksPerSecond * speed
+        // A jump plays once and holds; everything else loops.
+        time = motion == .jump ? min(time, Float(clip.length)) : time.truncatingRemainder(dividingBy: Float(clip.length))
         model.pose(clip, time: time)
     }
 }
@@ -1706,7 +1721,15 @@ final class Pilot: NSObject, SCNSceneRendererDelegate {
     var walkSpeed: Float = 400
     var yaw: Float = 0
     var pitch: Float = 0
-    var move = CGPoint.zero
+    var move = CGPoint.zero  // the on-screen joystick
+    var jumpPressed = false
+    var sneakPressed = false
+    var sneakChanged: ((Bool) -> Void)?
+    private var sneaking = false
+    private var jumping = false
+    private var height: Float = 160  // camera height above the feet
+    private var padJump = false  // controller buttons, as they were last frame
+    private var padSneak = false
     private let eye: Float = 160
     private var lastTime: TimeInterval = 0
     private var feet = SIMD3<Float>(0, 0, 0)
@@ -1721,6 +1744,27 @@ final class Pilot: NSObject, SCNSceneRendererDelegate {
         let step = lastTime == 0 ? 0 : Float(min(0.05, time - lastTime))
         lastTime = time
         guard let camera = renderer.pointOfView else { return }
+
+        // A game controller works alongside the touch controls.
+        var stick = move
+        if let pad = GCController.current?.extendedGamepad {
+            let x = pad.leftThumbstick.xAxis.value, y = pad.leftThumbstick.yAxis.value
+            if hypot(x, y) > 0.15 { stick = CGPoint(x: CGFloat(x), y: CGFloat(-y)) }
+            let lookX = pad.rightThumbstick.xAxis.value, lookY = pad.rightThumbstick.yAxis.value
+            if abs(lookX) > 0.15 { yaw -= lookX * 2.8 * step }
+            if abs(lookY) > 0.15 { pitch = max(-1.5, min(1.5, pitch + lookY * 2.0 * step)) }
+            if pad.buttonA.isPressed, !padJump { jumpPressed = true }
+            if pad.buttonB.isPressed, !padSneak { sneakPressed = true }
+            padJump = pad.buttonA.isPressed
+            padSneak = pad.buttonB.isPressed
+        }
+        if sneakPressed {
+            sneakPressed = false
+            setSneaking(!sneaking)
+        }
+        let wantsJump = jumpPressed
+        jumpPressed = false
+
         camera.eulerAngles = SCNVector3(pitch, yaw, 0)
         let right = SIMD3<Float>(cos(yaw), 0, -sin(yaw))
         let look = SIMD3<Float>(-sin(yaw) * cos(pitch), sin(pitch), -cos(yaw) * cos(pitch))
@@ -1731,32 +1775,46 @@ final class Pilot: NSObject, SCNSceneRendererDelegate {
             safe = nil
             fall = 0
             grounded = false
+            jumping = false
             smoothY = feet.y
             heading = yaw + Float.pi
         }
 
         if flying || solid == nil {
-            let push: SIMD3<Float> = right * Float(move.x) - look * Float(move.y)
+            let push: SIMD3<Float> = right * Float(stick.x) - look * Float(stick.y)
             camera.simdPosition += push * (flySpeed * step)
             feet = camera.simdPosition - SIMD3<Float>(0, eye, 0)
             fall = 0
             grounded = false
+            jumping = false
             smoothY = feet.y
             hero?.node.isHidden = true
         } else if let solid = solid {
+            if wantsJump, grounded {
+                setSneaking(false)  // jumping stands you up
+                fall = 650
+                grounded = false
+                jumping = true
+            }
             // A light push on the stick walks, a full push runs.
-            let push = min(1, Float(hypot(move.x, move.y)))
+            let push = min(1, Float(hypot(stick.x, stick.y)))
             var speed: Float = 0
-            if push > 0.85 { speed = walkSpeed } else if push > 0.1 { speed = 160 }
+            if push > 0.85 {
+                speed = sneaking ? 240 : walkSpeed
+            } else if push > 0.1 {
+                speed = sneaking ? 110 : 160
+            }
             let forward = SIMD3<Float>(-sin(yaw), 0, -cos(yaw))
             var direction = SIMD3<Float>(0, 0, 0)
             if speed > 0 {
-                direction = simd_normalize(right * Float(move.x) - forward * Float(move.y))
+                direction = simd_normalize(right * Float(stick.x) - forward * Float(stick.y))
             }
             walk(solid, direction * speed, step)
+            if grounded { jumping = false }
+            height += ((sneaking ? 115 : eye) - height) * min(1, step * 10)
 
             smoothY = abs(feet.y - smoothY) > 60 ? feet.y : smoothY + (feet.y - smoothY) * min(1, step * 15)
-            let head = SIMD3<Float>(feet.x, smoothY + eye, feet.z)
+            let head = SIMD3<Float>(feet.x, smoothY + height, feet.z)
             var place = head
             var seeHero = false
             if thirdPerson, let hero = hero {
@@ -1775,6 +1833,11 @@ final class Pilot: NSObject, SCNSceneRendererDelegate {
                 hero.node.simdEulerAngles = SIMD3<Float>(0, heading, 0)
                 if !grounded && fall < -500 {
                     hero.animate(.fall, step, speed: 1)
+                } else if jumping {
+                    hero.animate(.jump, step, speed: 1.6)
+                } else if sneaking {
+                    let motion: Hero.Motion = speed > 110 ? .sneakRun : (speed > 0 ? .sneakWalk : .sneak)
+                    hero.animate(motion, step, speed: 1)
                 } else if speed > 160 {
                     hero.animate(.run, step, speed: speed / 400)
                 } else if speed > 0 {
@@ -1789,6 +1852,13 @@ final class Pilot: NSObject, SCNSceneRendererDelegate {
         shown = camera.simdPosition
     }
 
+    private func setSneaking(_ on: Bool) {
+        if on == sneaking { return }
+        sneaking = on
+        let tell = sneakChanged
+        DispatchQueue.main.async { tell?(on) }
+    }
+
     private func walk(_ solid: Solid, _ velocity: SIMD3<Float>, _ step: Float) {
         let travel: SIMD3<Float> = velocity * step
         // Small hops, so a fast frame can't jump through a wall.
@@ -1798,8 +1868,15 @@ final class Pilot: NSObject, SCNSceneRendererDelegate {
         }
         fall = max(-2500, fall - 1800 * step)
         let next = feet.y + fall * step
-        if let ground = solid.floorHeight(feet.x, feet.z, below: feet.y + 45),
-           next <= ground || (grounded && fall <= 0 && ground >= feet.y - 45) {
+        if fall > 0 {
+            let top = feet + SIMD3<Float>(0, 170, 0)
+            if solid.reach(top, top + SIMD3<Float>(0, fall * step + 5, 0)) < 1 {
+                fall = 0
+                return
+            }
+        }
+        if fall <= 0, let ground = solid.floorHeight(feet.x, feet.z, below: feet.y + 45),
+           next <= ground || (grounded && ground >= feet.y - 45) {
             feet.y = ground
             fall = 0
             grounded = true
@@ -1816,12 +1893,70 @@ final class Pilot: NSObject, SCNSceneRendererDelegate {
     }
 }
 
-// Left half of the screen moves, right half looks.
+// Left half of the screen moves, right half looks, with buttons for jump and sneak.
 final class FlyView: SCNView {
     let pilot = Pilot()
     private var moveTouch: UITouch?
     private var moveStart = CGPoint.zero
     private var lookTouch: UITouch?
+    private let ring = UIView(frame: CGRect(x: 0, y: 0, width: 120, height: 120))
+    private let knob = UIView(frame: CGRect(x: 0, y: 0, width: 52, height: 52))
+    private let jumpButton = UIButton(type: .system)
+    private let sneakButton = UIButton(type: .system)
+
+    func addControls() {
+        for (circle, fill) in [(ring, 0.12), (knob, 0.45)] {
+            circle.layer.cornerRadius = circle.bounds.width / 2
+            circle.backgroundColor = UIColor(white: 1, alpha: CGFloat(fill))
+            circle.isUserInteractionEnabled = false
+            addSubview(circle)
+        }
+        ring.layer.borderWidth = 2
+        for (button, title) in [(jumpButton, "Jump"), (sneakButton, "Sneak")] {
+            button.setTitle(title, for: .normal)
+            button.setTitleColor(.white, for: .normal)
+            button.titleLabel?.font = .boldSystemFont(ofSize: 15)
+            button.frame = CGRect(x: 0, y: 0, width: 72, height: 72)
+            button.layer.cornerRadius = 36
+            button.layer.borderWidth = 2
+            button.layer.borderColor = UIColor(white: 1, alpha: 0.5).cgColor
+            button.backgroundColor = UIColor(white: 0, alpha: 0.35)
+            addSubview(button)
+        }
+        // React as the finger lands, not when it lifts.
+        jumpButton.addTarget(self, action: #selector(jumpDown), for: .touchDown)
+        sneakButton.addTarget(self, action: #selector(sneakDown), for: .touchDown)
+        pilot.sneakChanged = { [weak self] on in
+            self?.sneakButton.backgroundColor = on ? UIColor.systemBlue : UIColor(white: 0, alpha: 0.35)
+        }
+        restStick()
+    }
+
+    @objc private func jumpDown() { pilot.jumpPressed = true }
+    @objc private func sneakDown() { pilot.sneakPressed = true }
+
+    var showButtons = true {
+        didSet {
+            jumpButton.isHidden = !showButtons
+            sneakButton.isHidden = !showButtons
+        }
+    }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        jumpButton.center = CGPoint(x: bounds.width - 100, y: bounds.height - 105)
+        sneakButton.center = CGPoint(x: bounds.width - 190, y: bounds.height - 80)
+        if moveTouch == nil { restStick() }
+    }
+
+    // Where the joystick waits when no thumb is on it.
+    private func restStick() {
+        ring.center = CGPoint(x: 130, y: bounds.height - 115)
+        knob.center = ring.center
+        ring.alpha = 0.6
+        knob.alpha = 0.6
+        ring.layer.borderColor = UIColor(white: 1, alpha: 0.5).cgColor
+    }
 
     override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
         for touch in touches {
@@ -1829,6 +1964,10 @@ final class FlyView: SCNView {
             if point.x < bounds.width / 2, moveTouch == nil {
                 moveTouch = touch
                 moveStart = point
+                ring.center = point
+                knob.center = point
+                ring.alpha = 1
+                knob.alpha = 1
             } else if lookTouch == nil {
                 lookTouch = touch
             }
@@ -1839,9 +1978,17 @@ final class FlyView: SCNView {
         for touch in touches {
             let point = touch.location(in: self)
             if touch === moveTouch {
-                let x = max(-1, min(1, (point.x - moveStart.x) / 60))
-                let y = max(-1, min(1, (point.y - moveStart.y) / 60))
+                var x = (point.x - moveStart.x) / 60
+                var y = (point.y - moveStart.y) / 60
+                let far = hypot(x, y)
+                if far > 1 {
+                    x /= far
+                    y /= far
+                }
                 pilot.move = CGPoint(x: x, y: y)
+                knob.center = CGPoint(x: moveStart.x + x * 60, y: moveStart.y + y * 60)
+                // The ring lights up once you're running.
+                ring.layer.borderColor = far > 0.85 ? UIColor.systemYellow.cgColor : UIColor(white: 1, alpha: 0.5).cgColor
             } else if touch === lookTouch {
                 let before = touch.previousLocation(in: self)
                 pilot.yaw -= Float(point.x - before.x) * 0.006
@@ -1858,6 +2005,7 @@ final class FlyView: SCNView {
             if touch === moveTouch {
                 moveTouch = nil
                 pilot.move = .zero
+                restStick()
             } else if touch === lookTouch {
                 lookTouch = nil
             }
@@ -1875,6 +2023,7 @@ struct FlySceneView: UIViewRepresentable {
 
     func makeUIView(context: Context) -> FlyView {
         let view = FlyView(frame: .zero)
+        view.addControls()
         view.scene = world.scene
         view.pointOfView = world.camera
         view.isMultipleTouchEnabled = true
@@ -1891,6 +2040,7 @@ struct FlySceneView: UIViewRepresentable {
         view.pilot.flySpeed = flySpeed
         view.pilot.walkSpeed = walkSpeed
         view.pilot.flying = flying
+        view.showButtons = !flying
         view.pilot.thirdPerson = thirdPerson
     }
 }
