@@ -1,4 +1,4 @@
-// Freedom v0.8: walk around levels, view textures and animated characters, all from your own game files.
+// Freedom v0.9: walk around levels, view textures and animated characters, all from your own game files.
 // ZIP/TEX/PRM/ANM layout and skinning math follows the MIT-licensed decoders in github.com/kaustubhxd/ReFreedomFighters.
 import SwiftUI
 import SceneKit
@@ -1069,6 +1069,34 @@ final class Solid {
         }
     }
 
+    // Big floors about as high as the start, each as far as possible from the ones already picked.
+    func spots(_ count: Int, near start: SIMD3<Float>) -> [SIMD3<Float>] {
+        var candidates: [SIMD3<Float>] = []
+        for t in triangles where t.isFloor {
+            let area = simd_length(simd_cross(t.b - t.a, t.c - t.a)) / 2
+            let middle = (t.a + t.b + t.c) / 3
+            if area > 20_000, abs(middle.y - (start.y - 150)) < 400, simd_distance(middle, start) < 20_000 {
+                candidates.append(middle + SIMD3<Float>(0, 160, 0))
+            }
+        }
+        var picked: [SIMD3<Float>] = [start]
+        while picked.count <= count {
+            var best: SIMD3<Float>?
+            var bestGap: Float = 800
+            for c in candidates {
+                var gap = Float.greatestFiniteMagnitude
+                for p in picked { gap = min(gap, simd_distance(c, p)) }
+                if gap > bestGap {
+                    best = c
+                    bestGap = gap
+                }
+            }
+            guard let next = best else { break }
+            picked.append(next)
+        }
+        return Array(picked.dropFirst())
+    }
+
     // The highest floor under this spot that isn't above "top".
     func floorHeight(_ x: Float, _ z: Float, below top: Float) -> Float? {
         var best: Float?
@@ -1249,10 +1277,21 @@ func addMesh(_ prm: [UInt8], _ entry: Int, _ object: Placed, _ textures: [Int: T
     // The game's vertex colours are its baked lighting.
     func light(_ byte: UInt8) -> Float { pow(Float(byte) / 255 * brightness, 2.2) }
     let blended = key.flags & 0x402607 != 0
+    // Dirt, shadows, glows and rugs lie exactly on the floor or wall. Lift them a hair off it
+    // along the surface direction, or the two flicker through each other.
+    let lift: Float
+    if key.flags & 0x40000 != 0 {
+        lift = 0.8
+    } else if object.name.lowercased().hasPrefix("rug") {
+        lift = 0.5
+    } else {
+        lift = blended ? 0.3 : 0
+    }
     for i in 0..<vertexCount {
         let o = vertexStart + 36 * i
         let local3 = try prm.floats3(o)
-        let world = object.rotation * local3 + object.position
+        let normal = try prm.floats3(o + 12)
+        let world = object.rotation * (local3 + normal * lift) + object.position
         batch.vertices.append(world.x)
         batch.vertices.append(world.y)
         batch.vertices.append(-world.z)  // the game's Z points the other way
@@ -1262,6 +1301,9 @@ func addMesh(_ prm: [UInt8], _ entry: Int, _ object: Placed, _ textures: [Int: T
         batch.vertices.append(light(prm[o + 25]))
         batch.vertices.append(light(prm[o + 24]))
         batch.vertices.append(blended ? Float(prm[o + 27]) / 255 : 1)
+    }
+    if simd_determinant(object.rotation) < 0 {
+        for i in stride(from: 0, to: local.count, by: 3) { local.swapAt(i, i + 1) }
     }
     batch.indices.append(contentsOf: local.map { $0 + base })
     // Shadows, glows and effects can be walked through; everything else is solid.
@@ -1284,7 +1326,7 @@ func levelMaterial(_ key: LevelBatchKey, _ tex: [UInt8], _ texture: Texture) thr
     let blended = flags & 0x402607 != 0
     let material = SCNMaterial()
     material.lightingModel = .constant
-    material.isDoubleSided = true
+    material.isDoubleSided = flags & 0x80000 != 0
     material.diffuse.contents = try decodeTexture(tex, texture, keepAlpha: blended)
     material.diffuse.wrapS = flags & 0x4000 != 0 ? .clamp : .repeat
     material.diffuse.wrapT = flags & 0x8000 != 0 ? .clamp : .repeat
@@ -1338,8 +1380,11 @@ func buildWorld(_ url: URL, brightness: Float) throws -> LevelWorld {
     let world = LevelWorld()
 
     for (number, object) in objects.enumerated() {
-        if object.name == "HeroStartPos" {
-            let area = object.parent >= 0 ? objects[object.parent].name : "Start"
+        // Where the hero stands when the mission starts, plus any checkpoints.
+        let isHero = object.name == "Hero" && object.kind == 0x100001 && !object.hidden
+        if isHero || object.name == "HeroStartPos", simd_length(object.position) > 1 {
+            var area = object.parent >= 0 ? objects[object.parent].name : "Start"
+            if isHero { area = "Mission start" }
             world.spawns.append(SpawnPoint(id: number, name: area,
                 position: SIMD3<Float>(object.position.x, object.position.y + 150, -object.position.z)))
         }
@@ -1362,8 +1407,18 @@ func buildWorld(_ url: URL, brightness: Float) throws -> LevelWorld {
     }
     if world.triangles == 0 { throw GameError("Nothing to draw in this level.") }
 
-    world.spawns.sort { $0.name < $1.name }
-    if world.spawns.isEmpty { world.spawns = [SpawnPoint(id: 0, name: "Start", position: SIMD3<Float>(0, 200, 0))] }
+    world.spawns.sort { a, b in
+        if (a.name == "Mission start") != (b.name == "Mission start") { return a.name == "Mission start" }
+        return a.name < b.name
+    }
+    if world.spawns.isEmpty { world.spawns = [SpawnPoint(id: -1, name: "Start", position: SIMD3<Float>(0, 200, 0))] }
+    // Some levels mark no checkpoints, so pick spread-out places with a floor.
+    if world.spawns.count < 2 {
+        let start = world.spawns[0].position
+        for (i, spot) in world.solid.spots(8, near: start).enumerated() {
+            world.spawns.append(SpawnPoint(id: -2 - i, name: "Spot \(i + 1)", position: spot))
+        }
+    }
 
     let camera = SCNCamera()
     camera.automaticallyAdjustsZRange = false
