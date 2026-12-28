@@ -1120,6 +1120,7 @@ struct LevelBatchKey: Hashable {
 struct LevelBatch {
     var vertices: [Float] = []  // 9 per vertex: position, UV, colour
     var indices: [UInt32] = []
+    var owners: [Int32] = []  // which mesh each triangle came from
 }
 
 struct SpawnPoint: Identifiable {
@@ -1140,6 +1141,11 @@ final class Solid {
     }
 
     private var triangles: [Triangle] = []
+    private var meshes = 0
+    func nextMesh() -> Int {
+        meshes += 1
+        return meshes
+    }
     private var cells: [Int: [Int32]] = [:]
     private let cellSize: Float = 200
     private(set) var lowest: Float = .greatestFiniteMagnitude
@@ -1433,6 +1439,7 @@ func addMesh(_ prm: [UInt8], _ entry: Int, _ object: Placed, _ textures: [Int: T
         for i in stride(from: 0, to: local.count, by: 3) { local.swapAt(i, i + 1) }
     }
     batch.indices.append(contentsOf: local.map { $0 + base })
+    batch.owners.append(contentsOf: repeatElement(Int32(solid.nextMesh()), count: local.count / 3))
     // Shadows, glows and effects can be walked through; everything else is solid.
     let glow = blended && key.flags & 0x2 != 0 && key.flags & 0x400 == 0
     if key.flags & 0x62000 == 0, !glow {
@@ -1446,6 +1453,126 @@ func addMesh(_ prm: [UInt8], _ entry: Int, _ object: Placed, _ textures: [Int: T
     }
     batches[key] = batch
     return true
+}
+
+// Many levels put two surfaces in exactly the same place (patches, signs, trim). The phone
+// can't tell which is in front, so they flicker. Find those and raise one a hair above the other.
+struct Face {
+    let key: LevelBatchKey
+    let triangle: Int
+    let owner: Int32
+    let p: [SIMD3<Float>]
+    let normal: SIMD3<Float>
+}
+
+struct PlaneCell: Hashable {
+    let side: Int
+    let band: Int
+    let x: Int
+    let y: Int
+}
+
+// Do two triangles in the same plane cover common ground? Touching edges don't count.
+func trianglesOverlap(_ a: [SIMD2<Float>], _ b: [SIMD2<Float>]) -> Bool {
+    for shape in [a, b] {
+        for i in 0..<3 {
+            let edge = shape[(i + 1) % 3] - shape[i]
+            let length = simd_length(edge)
+            if length < 0.000001 { continue }
+            let axis = SIMD2<Float>(edge.y, -edge.x) / length
+            let pa = a.map { simd_dot($0, axis) }
+            let pb = b.map { simd_dot($0, axis) }
+            if min(pa.max()!, pb.max()!) - max(pa.min()!, pb.min()!) < 1 { return false }
+        }
+    }
+    return true
+}
+
+func separateOverlaps(_ batches: inout [LevelBatchKey: LevelBatch]) {
+    var faces: [Face] = []
+    var meshArea: [Int32: Float] = [:]
+    for (key, batch) in batches {
+        for t in 0..<(batch.indices.count / 3) {
+            let p: [SIMD3<Float>] = (0..<3).map { corner in
+                let o = Int(batch.indices[3 * t + corner]) * 9
+                return SIMD3<Float>(batch.vertices[o], batch.vertices[o + 1], batch.vertices[o + 2])
+            }
+            let cross = simd_cross(p[1] - p[0], p[2] - p[0])
+            let length = simd_length(cross)
+            guard length > 1, length.isFinite, p.allSatisfy({ simd_reduce_max(simd_abs($0)) < 100_000 }) else { continue }
+            let owner = batch.owners[t]
+            meshArea[owner, default: 0] += length / 2
+            faces.append(Face(key: key, triangle: t, owner: owner, p: p, normal: cross / length))
+        }
+    }
+    // Solid surfaces go underneath see-through ones, and big pieces underneath small ones.
+    faces.sort { a, b in
+        let seeA = a.key.flags & 0x402607 != 0, seeB = b.key.flags & 0x402607 != 0
+        if seeA != seeB { return seeB }
+        let areaA = meshArea[a.owner] ?? 0, areaB = meshArea[b.owner] ?? 0
+        if areaA != areaB { return areaA > areaB }
+        if a.owner != b.owner { return a.owner < b.owner }
+        return a.triangle < b.triangle
+    }
+
+    var cells: [PlaneCell: [Int32]] = [:]
+    var levels = [Int](repeating: 0, count: faces.count)
+    for (number, face) in faces.enumerated() {
+        let n = face.normal
+        let size = simd_abs(n)
+        let axis = size.x >= size.y && size.x >= size.z ? 0 : (size.y >= size.z ? 1 : 2)
+        let u = axis == 0 ? 1 : 0
+        let v = axis == 2 ? 1 : 2
+        func flat(_ p: [SIMD3<Float>]) -> [SIMD2<Float>] { p.map { SIMD2<Float>($0[u], $0[v]) } }
+        let mine = flat(face.p)
+        let band = Int((simd_dot(n, face.p[0]) / 4).rounded())
+        let side = axis * 2 + (n[axis] > 0 ? 1 : 0)
+        let x0 = Int((min(mine[0].x, mine[1].x, mine[2].x) / 200).rounded(.down))
+        let x1 = Int((max(mine[0].x, mine[1].x, mine[2].x) / 200).rounded(.down))
+        let y0 = Int((min(mine[0].y, mine[1].y, mine[2].y) / 200).rounded(.down))
+        let y1 = Int((max(mine[0].y, mine[1].y, mine[2].y) / 200).rounded(.down))
+        if (x1 - x0 + 1) * (y1 - y0 + 1) > 400 { continue }  // backdrop pieces
+
+        var level = 0
+        for x in x0...x1 {
+            for y in y0...y1 {
+                for near in (band - 1)...(band + 1) {
+                    for index in cells[PlaneCell(side: side, band: near, x: x, y: y)] ?? [] {
+                        let j = Int(index)
+                        if levels[j] < level { continue }
+                        let other = faces[j]
+                        if simd_dot(n, other.normal) < 0.999 { continue }
+                        if face.p.contains(where: { abs(simd_dot(other.normal, $0 - other.p[0])) > 0.6 }) { continue }
+                        if trianglesOverlap(mine, flat(other.p)) { level = min(6, levels[j] + 1) }
+                    }
+                }
+            }
+        }
+        for x in x0...x1 {
+            for y in y0...y1 {
+                cells[PlaneCell(side: side, band: band, x: x, y: y), default: []].append(Int32(number))
+            }
+        }
+        levels[number] = level
+    }
+
+    for (number, face) in faces.enumerated() where levels[number] > 0 {
+        guard var batch = batches[face.key] else { continue }
+        batches[face.key] = nil  // so the arrays are changed in place, not copied
+        let raise = face.normal * (0.6 * Float(levels[number]))
+        for corner in 0..<3 {
+            // A raised triangle gets its own copy of each corner.
+            let slot = 3 * face.triangle + corner
+            let o = Int(batch.indices[slot]) * 9
+            var vertex = Array(batch.vertices[o..<(o + 9)])
+            vertex[0] += raise.x
+            vertex[1] += raise.y
+            vertex[2] += raise.z
+            batch.indices[slot] = UInt32(batch.vertices.count / 9)
+            batch.vertices.append(contentsOf: vertex)
+        }
+        batches[face.key] = batch
+    }
 }
 
 func levelMaterial(_ key: LevelBatchKey, _ tex: [UInt8], _ texture: Texture) throws -> SCNMaterial {
@@ -1526,6 +1653,8 @@ func buildWorld(_ url: URL, brightness: Float) throws -> LevelWorld {
             entry = try prm.u32(entry + 0x08) & 0x01ffffff
         }
     }
+
+    separateOverlaps(&batches)
 
     for (key, batch) in batches {
         guard let texture = textures[key.texture], let material = try? levelMaterial(key, tex, texture) else { continue }
