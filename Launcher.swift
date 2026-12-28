@@ -850,19 +850,29 @@ final class CharacterModel: Identifiable {
     // Where the right hand was after the last pose.
     private(set) var hand: (rotation: simd_float3x3, position: SIMD3<Float>)?
 
-    func pose(_ clip: Clip, time: Float, upper: Clip? = nil, upperTime: Float = 0) {
+    func pose(_ clip: Clip, time: Float, upper: Clip? = nil, upperTime: Float = 0,
+              blendTime: Float = 0, blend: Float = 0) {
         guard let animation = animation else { return }
         var turns = bones.map { $0.q }
         var moves = bones.map { $0.t }
         // The upper-body clip goes second, so it wins for the bones it covers.
-        var layers: [(clip: Clip, time: Float)] = [(clip, time)]
-        if let upper = upper { layers.append((upper, upperTime)) }
+        // "blend" then mixes in a second frame of it, for aiming between two heights.
+        var layers: [(clip: Clip, time: Float, weight: Float)] = [(clip, time, 1)]
+        if let upper = upper {
+            layers.append((upper, upperTime, 1))
+            if blend > 0.001 { layers.append((upper, blendTime, blend)) }
+        }
         for layer in layers {
             for track in layer.clip.tracks {
                 guard let value = try? animation.sample(track, fit: layer.clip.fit, time: layer.time,
                                                         rest: bones[track.row]) else { continue }
-                turns[track.row] = value.q
-                moves[track.row] = value.t
+                if layer.weight >= 1 {
+                    turns[track.row] = value.q
+                    moves[track.row] = value.t
+                } else {
+                    turns[track.row] = quaternionBlend(turns[track.row], value.q, layer.weight)
+                    moves[track.row] += (value.t - moves[track.row]) * layer.weight
+                }
             }
         }
 
@@ -1008,6 +1018,9 @@ struct Gun {
     let name: String
     let node: SCNNode
     let isRifle: Bool  // held with both hands
+    let magazine: Int
+    let delay: Float  // seconds between shots
+    let automatic: Bool  // keeps firing while the button is down
 }
 
 final class Hero {
@@ -1026,12 +1039,41 @@ final class Hero {
     private var upperTime: Float = 0
     private(set) var guns: [Gun] = []
     private var held = -1  // -1 is empty hands
+    private var rounds: [Int] = []
+    private var back: Clip?
+    private var left: Clip?
+    private var right: Clip?
+    private var sneakBack: Clip?
+    var gun: Gun? { held < 0 ? nil : guns[held] }
+    var loaded: Int {
+        get { held < 0 ? 0 : rounds[held] }
+        set { if held >= 0 { rounds[held] = newValue } }
+    }
+    var reloadTime: Float {
+        guard let gun = gun, let clip = reloadClip(gun) else { return 1.5 }
+        return Float(clip.length) / clip.ticksPerSecond
+    }
+
+    private func clip(_ name: String) -> Clip? {
+        model.clips.first { $0.name.caseInsensitiveCompare(name) == .orderedSame }
+    }
+
+    private func reloadClip(_ gun: Gun) -> Clip? {
+        clip(gun.isRifle ? "UB_Reload_Rifle" : "UB_Reload_Pistol")
+    }
+
+    func flash(_ on: Bool) {
+        for (i, gun) in guns.enumerated() {
+            gun.node.childNode(withName: "flash", recursively: false)?.isHidden = !(on && i == held)
+        }
+    }
     var node: SCNNode { model.body }
 
     func add(_ gun: Gun) {
         gun.node.isHidden = true
         node.addChildNode(gun.node)
         guns.append(gun)
+        rounds.append(gun.magazine)
     }
 
     // Empty hands, then each gun in turn. Returns what's held now.
@@ -1054,11 +1096,16 @@ final class Hero {
         sneak = find("Sneak_Stand")
         sneakWalk = find("Sneak_Walk_Forward")
         sneakRun = find("Sneak_Run_Forward")
+        back = find("Walk_Backwards")
+        left = find("Run_Left")
+        right = find("Run_Right")
+        sneakBack = find("Sneak_Walk_Backwards")
     }
 
-    enum Motion { case stand, walk, run, fall, jump, sneak, sneakWalk, sneakRun }
+    enum Motion { case stand, walk, run, fall, jump, sneak, sneakWalk, sneakRun, back, left, right, sneakBack }
 
-    func animate(_ motion: Motion, _ step: Float, speed: Float) {
+    // "aim" is how far up or down you're pointing (radians); "reload" runs from 0 to 1.
+    func animate(_ motion: Motion, _ step: Float, speed: Float, aim: Float? = nil, reload: Float? = nil) {
         let wanted: Clip?
         switch motion {
         case .stand: wanted = stand
@@ -1069,6 +1116,10 @@ final class Hero {
         case .sneak: wanted = sneak
         case .sneakWalk: wanted = sneakWalk
         case .sneakRun: wanted = sneakRun
+        case .back: wanted = back
+        case .left: wanted = left
+        case .right: wanted = right
+        case .sneakBack: wanted = sneakBack
         }
         guard let clip = wanted else { return }
         if clip.name != playing {
@@ -1084,24 +1135,41 @@ final class Hero {
         }
 
         let gun = guns[held]
-        var wantedUpper = "UB_Hold_Gun"
-        if gun.isRifle {
-            wantedUpper = "UB_Hold_Rifle"
-            if motion == .run || motion == .sneakRun { wantedUpper = "UB_Run_Rifle" }
-            if motion == .sneak { wantedUpper = "UB_Hold_Rifle_Crouching" }
-        }
-        let upper = model.clips.first { $0.name == wantedUpper }
-        if let upper = upper {
-            if upper.name != upperPlaying {
-                upperPlaying = upper.name
-                upperTime = 0
+        if let progress = reload, let upper = reloadClip(gun) {
+            model.pose(clip, time: time, upper: upper, upperTime: progress * Float(upper.length - 1))
+        } else if let pitch = aim, let upper = self.clip(gun.isRifle ? "UB_Aim_Rifle" : "UB_Aim_Gun"),
+                  upper.length > 292 {
+            // The aim animation is a grid of poses. These frames face straight ahead,
+            // each at the height (in degrees) written next to it.
+            let rows: [(angle: Float, frame: Float)] = gun.isRifle
+                ? [(-81, 292), (-46, 97), (-3, 32), (36, 162), (63, 227)]
+                : [(-87, 292), (-53, 97), (-3, 32), (35, 162), (71, 227)]
+            let angle = max(rows[0].angle, min(rows[4].angle, pitch * 180 / Float.pi))
+            var low = 0
+            while low < 3, angle > rows[low + 1].angle { low += 1 }
+            let part = (angle - rows[low].angle) / (rows[low + 1].angle - rows[low].angle)
+            model.pose(clip, time: time, upper: upper, upperTime: rows[low].frame,
+                       blendTime: rows[low + 1].frame, blend: part)
+        } else {
+            var wantedUpper = "UB_Hold_Gun"
+            if gun.isRifle {
+                wantedUpper = "UB_Hold_Rifle"
+                if motion == .run || motion == .sneakRun { wantedUpper = "UB_Run_Rifle" }
+                if motion == .sneak { wantedUpper = "UB_Hold_Rifle_Crouching" }
             }
-            upperTime = (upperTime + step * upper.ticksPerSecond * speed)
-                .truncatingRemainder(dividingBy: Float(upper.length))
-            // Arms that swing with the legs stay in step with them.
-            if upper.length == clip.length { upperTime = time }
+            let upper = self.clip(wantedUpper)
+            if let upper = upper {
+                if upper.name != upperPlaying {
+                    upperPlaying = upper.name
+                    upperTime = 0
+                }
+                upperTime = (upperTime + step * upper.ticksPerSecond * speed)
+                    .truncatingRemainder(dividingBy: Float(upper.length))
+                // Arms that swing with the legs stay in step with them.
+                if upper.length == clip.length { upperTime = time }
+            }
+            model.pose(clip, time: time, upper: upper, upperTime: upperTime)
         }
-        model.pose(clip, time: time, upper: upper, upperTime: upperTime)
 
         if let hand = model.hand {
             // How the game's grip points line up with the hand bone.
@@ -1165,12 +1233,50 @@ func buildHero(_ prm: [UInt8], _ anm: [UInt8], _ tex: [UInt8], _ textures: [Int:
     let clips = try animation.clips(for: first, bones: bones, rows: rows)
     let hero = Hero(CharacterModel(body: body, parts: parts, bones: bones, animation: animation,
                                    clips: clips, skipped: 0))
-    for (group, name, isRifle) in [("GunBeretta92", "Pistol", false), ("RifleKalasnikovAK2K", "AK", true)] {
-        if let node = try? buildGun(prm, tex, textures, objects, group) {
-            hero.add(Gun(name: name, node: node, isRifle: isRifle))
-        }
+    // Magazine sizes and fire rates are our own numbers, not the game's.
+    if let node = try? buildGun(prm, tex, textures, objects, "GunBeretta92") {
+        hero.add(Gun(name: "Pistol", node: node, isRifle: false, magazine: 15, delay: 0.22, automatic: false))
+    }
+    if let node = try? buildGun(prm, tex, textures, objects, "RifleKalasnikovAK2K") {
+        hero.add(Gun(name: "AK", node: node, isRifle: true, magazine: 30, delay: 0.1, automatic: true))
     }
     return hero
+}
+
+// A round soft-edged dot, drawn by us, for flashes and bullet marks.
+func dotImage(_ inner: UIColor, _ outer: UIColor) -> UIImage {
+    let size = CGSize(width: 64, height: 64)
+    return UIGraphicsImageRenderer(size: size).image { context in
+        let colors = [inner.cgColor, outer.cgColor] as CFArray
+        guard let gradient = CGGradient(colorsSpace: CGColorSpaceCreateDeviceRGB(), colors: colors,
+                                        locations: [0.25, 1]) else { return }
+        let middle = CGPoint(x: 32, y: 32)
+        context.cgContext.drawRadialGradient(gradient, startCenter: middle, startRadius: 0,
+                                             endCenter: middle, endRadius: 32, options: [])
+    }
+}
+
+func dotPlane(_ width: CGFloat, _ image: UIImage) -> SCNPlane {
+    let plane = SCNPlane(width: width, height: width)
+    let material = SCNMaterial()
+    material.lightingModel = .constant
+    material.diffuse.contents = image
+    material.isDoubleSided = true
+    material.writesToDepthBuffer = false
+    plane.materials = [material]
+    return plane
+}
+
+func muzzleFlash() -> SCNNode {
+    let image = dotImage(UIColor(red: 1, green: 0.95, blue: 0.7, alpha: 1),
+                         UIColor(red: 1, green: 0.5, blue: 0, alpha: 0))
+    let plane = dotPlane(24, image)
+    plane.firstMaterial?.blendMode = .add
+    let node = SCNNode(geometry: plane)
+    node.name = "flash"
+    node.constraints = [SCNBillboardConstraint()]
+    node.isHidden = true
+    return node
 }
 
 // A weapon in the level is a group holding its model and a "PosBox_Hand" marking the grip.
@@ -1253,6 +1359,13 @@ func buildGun(_ prm: [UInt8], _ tex: [UInt8], _ textures: [Int: Texture],
                                     elements: [SCNGeometryElement(indices: indices, primitiveType: .triangles)])
             shape.materials = [material]
             node.addChildNode(SCNNode(geometry: shape))
+        }
+        if let exit = children.first(where: { $0.name == "PosBox_MuzzleExit" }) {
+            let inGroup = toGroup * (exit.position - parent.position)
+            let p = gripTurn.transpose * (inGroup - gripShift)
+            let flash = muzzleFlash()
+            flash.simdPosition = SIMD3<Float>(p.x, p.y, -p.z)
+            node.addChildNode(flash)
         }
         return node
     }
@@ -1403,10 +1516,11 @@ final class Solid {
     }
 
     // How far along the line from "start" to "end" you get before hitting something (0 to 1).
-    func reach(_ start: SIMD3<Float>, _ end: SIMD3<Float>) -> Float {
+    func cast(_ start: SIMD3<Float>, _ end: SIMD3<Float>) -> (part: Float, normal: SIMD3<Float>) {
         let line = end - start
         let middle = (start + end) / 2
         var nearest: Float = 1
+        var facing = SIMD3<Float>(0, 1, 0)
         forNearby(middle.x, middle.z, max(abs(line.x), abs(line.z)) / 2 + 1) { t in
             let ab = t.b - t.a, ac = t.c - t.a
             let p = simd_cross(line, ac)
@@ -1419,9 +1533,28 @@ final class Solid {
             let v = simd_dot(line, q) / d
             if v < 0 || u + v > 1 { return }
             let hit = simd_dot(ac, q) / d
-            if hit > 0, hit < nearest { nearest = hit }
+            if hit > 0, hit < nearest {
+                nearest = hit
+                facing = simd_normalize(simd_cross(ab, ac))
+            }
         }
-        return nearest
+        return (nearest, facing)
+    }
+
+    func reach(_ start: SIMD3<Float>, _ end: SIMD3<Float>) -> Float {
+        cast(start, end).part
+    }
+
+    // Where a bullet lands, checking a short stretch at a time so long shots stay fast.
+    func shoot(from start: SIMD3<Float>, along direction: SIMD3<Float>) -> (point: SIMD3<Float>, normal: SIMD3<Float>)? {
+        var from = start
+        for _ in 0..<50 {
+            let to = from + direction * 400
+            let found = cast(from, to)
+            if found.part < 1 { return (from + (to - from) * found.part, found.normal) }
+            from = to
+        }
+        return nil
     }
 
     // Pushes a standing body sideways out of any wall it overlaps.
@@ -1872,6 +2005,13 @@ func buildWorld(_ url: URL, brightness: Float) throws -> LevelWorld {
 // MARK: - Walking around
 
 // Moves the player every frame. SceneKit calls this from its own render thread.
+// What the on-screen controls need to know.
+struct Hud: Equatable {
+    var armed = false
+    var aiming = false
+    var title = "No gun"
+}
+
 final class Pilot: NSObject, SCNSceneRendererDelegate {
     var solid: Solid?
     var hero: Hero?
@@ -1886,8 +2026,23 @@ final class Pilot: NSObject, SCNSceneRendererDelegate {
     var sneakPressed = false
     var sneakChanged: ((Bool) -> Void)?
     var gunPressed = false
-    var gunChanged: ((String) -> Void)?
     private var padGun = false
+    private var padTrigger = false
+    var aimToggled = false
+    var fireHeld = false
+    var fireTapped = false
+    var reloadPressed = false
+    var lookScale: Float = 1  // slower turning while aiming
+    var marks: SCNNode?
+    var hudChanged: ((Hud) -> Void)?
+    private var hud = Hud()
+    private var cooldown: Float = 0
+    private var reloading: Float = 0  // seconds left
+    private var reloadLength: Float = 1
+    private var armsUp: Float = 0  // keeps the gun raised just after a shot
+    private var flashLeft: Float = 0
+    private var zoom: Float = 0
+    private let markShape = dotPlane(7, dotImage(UIColor(white: 0.03, alpha: 0.95), UIColor(white: 0.1, alpha: 0)))
     private var sneaking = false
     private var jumping = false
     private var height: Float = 160  // camera height above the feet
@@ -1910,6 +2065,8 @@ final class Pilot: NSObject, SCNSceneRendererDelegate {
 
         // A game controller works alongside the touch controls.
         var stick = move
+        var padAim = false
+        var padFire = false
         if let pad = GCController.current?.extendedGamepad {
             let x = pad.leftThumbstick.xAxis.value, y = pad.leftThumbstick.yAxis.value
             if hypot(x, y) > 0.15 { stick = CGPoint(x: CGFloat(x), y: CGFloat(-y)) }
@@ -1922,13 +2079,18 @@ final class Pilot: NSObject, SCNSceneRendererDelegate {
             padSneak = pad.buttonB.isPressed
             if pad.buttonY.isPressed, !padGun { gunPressed = true }
             padGun = pad.buttonY.isPressed
+            padAim = pad.leftTrigger.isPressed
+            padFire = pad.rightTrigger.isPressed
+            if padFire, !padTrigger { fireTapped = true }
+            padTrigger = padFire
+            if pad.buttonX.isPressed { reloadPressed = true }
         }
         if gunPressed {
             gunPressed = false
-            if let name = hero?.nextGun() {
-                let tell = gunChanged
-                DispatchQueue.main.async { tell?(name) }
-            }
+            reloading = 0
+            armsUp = 0
+            _ = hero?.nextGun()
+            if hero?.gun == nil { aimToggled = false }
         }
         if sneakPressed {
             sneakPressed = false
@@ -1936,6 +2098,46 @@ final class Pilot: NSObject, SCNSceneRendererDelegate {
         }
         let wantsJump = jumpPressed
         jumpPressed = false
+
+        // Shooting
+        let gun = flying ? nil : hero?.gun
+        let aiming = gun != nil && (aimToggled || padAim)
+        cooldown = max(0, cooldown - step)
+        armsUp = max(0, armsUp - step)
+        flashLeft = max(0, flashLeft - step)
+        var shot = false
+        if let gun = gun, let hero = hero {
+            if reloading > 0 {
+                reloading -= step
+                if reloading <= 0 {
+                    reloading = 0
+                    hero.loaded = gun.magazine
+                }
+            } else {
+                let trigger = fireTapped || (gun.automatic && (fireHeld || padFire))
+                if reloadPressed, hero.loaded < gun.magazine {
+                    startReload()
+                } else if trigger, cooldown == 0 {
+                    if hero.loaded == 0 {
+                        startReload()
+                    } else {
+                        hero.loaded -= 1
+                        cooldown = gun.delay
+                        armsUp = 0.8
+                        flashLeft = 0.05
+                        shot = true
+                    }
+                }
+            }
+        }
+        // A tap during the short gap between shots still counts.
+        if gun == nil || cooldown == 0 || shot { fireTapped = false }
+        reloadPressed = false
+        let engaged = gun != nil && (aiming || armsUp > 0)
+        zoom += ((aiming ? 1 : 0) - zoom) * min(1, step * 10)
+        lookScale = 1 - 0.4 * zoom
+        camera.camera?.fieldOfView = CGFloat(65 - 20 * zoom)
+        hero?.flash(flashLeft > 0)
 
         camera.eulerAngles = SCNVector3(pitch, yaw, 0)
         let right = SIMD3<Float>(cos(yaw), 0, -sin(yaw))
@@ -1976,6 +2178,7 @@ final class Pilot: NSObject, SCNSceneRendererDelegate {
             } else if push > 0.1 {
                 speed = sneaking ? 110 : 160
             }
+            if engaged { speed = min(speed, sneaking ? 110 : 160) }
             let forward = SIMD3<Float>(-sin(yaw), 0, -cos(yaw))
             var direction = SIMD3<Float>(0, 0, 0)
             if speed > 0 {
@@ -1991,37 +2194,99 @@ final class Pilot: NSObject, SCNSceneRendererDelegate {
             var seeHero = false
             if thirdPerson, let hero = hero {
                 // Behind him and over the right shoulder, pulled in if a wall is in the way.
-                let wanted = head + right * 35 - look * 260
+                let wanted = head + right * (35 + 15 * zoom) - look * (260 - 140 * zoom)
                 let length = simd_distance(head, wanted)
                 let open = max(0, solid.reach(head, wanted) * length - 20)
                 place = head + (wanted - head) * (open / length)
                 seeHero = open > 70
 
-                if speed > 0 {
+                // With the gun up he faces where you look; otherwise where he's going.
+                if engaged {
+                    let turn = yaw + Float.pi - heading
+                    heading += atan2(sin(turn), cos(turn)) * min(1, step * 20)
+                } else if speed > 0 {
                     let turn = atan2(direction.x, direction.z) - heading
                     heading += atan2(sin(turn), cos(turn)) * min(1, step * 12)
                 }
                 hero.node.simdPosition = SIMD3<Float>(feet.x, smoothY, feet.z)
                 hero.node.simdEulerAngles = SIMD3<Float>(0, heading, 0)
+
+                var motion = Hero.Motion.stand
+                var rate: Float = 1
                 if !grounded && fall < -500 {
-                    hero.animate(.fall, step, speed: 1)
+                    motion = .fall
                 } else if jumping {
-                    hero.animate(.jump, step, speed: 1.6)
+                    motion = .jump
+                    rate = 1.6
+                } else if engaged && speed > 0 {
+                    // Strafing and backing away while the gun stays forward.
+                    let along = simd_dot(direction, forward)
+                    let side = simd_dot(direction, right)
+                    if abs(along) >= abs(side) {
+                        if sneaking {
+                            motion = along > 0 ? .sneakWalk : .sneakBack
+                        } else {
+                            motion = along > 0 ? .walk : .back
+                        }
+                    } else if sneaking {
+                        motion = .sneakWalk
+                    } else {
+                        motion = side > 0 ? .right : .left
+                        rate = 0.5
+                    }
                 } else if sneaking {
-                    let motion: Hero.Motion = speed > 110 ? .sneakRun : (speed > 0 ? .sneakWalk : .sneak)
-                    hero.animate(motion, step, speed: 1)
+                    motion = speed > 110 ? .sneakRun : (speed > 0 ? .sneakWalk : .sneak)
                 } else if speed > 160 {
-                    hero.animate(.run, step, speed: speed / 400)
+                    motion = .run
+                    rate = speed / 400
                 } else if speed > 0 {
-                    hero.animate(.walk, step, speed: 1)
-                } else {
-                    hero.animate(.stand, step, speed: 1)
+                    motion = .walk
                 }
+                let progress: Float? = reloading > 0 ? 1 - reloading / reloadLength : nil
+                hero.animate(motion, step, speed: rate, aim: engaged ? pitch : nil, reload: progress)
             }
             hero?.node.isHidden = !seeHero
             camera.simdPosition = place
+
+            if shot {
+                // Start level with Chris, so things behind him don't catch the bullet.
+                let start = place + look * simd_distance(place, head)
+                if let hit = solid.shoot(from: start, along: look) {
+                    leaveMark(hit.point, simd_dot(hit.normal, look) > 0 ? -hit.normal : hit.normal)
+                }
+            }
         }
         shown = camera.simdPosition
+
+        var now = Hud()
+        if let gun = gun, let hero = hero {
+            now = Hud(armed: true, aiming: aiming,
+                      title: gun.name + "\n" + (reloading > 0 ? "..." : String(hero.loaded)))
+        } else {
+            now.title = hero?.gun?.name ?? "No gun"
+        }
+        if now != hud {
+            hud = now
+            let tell = hudChanged
+            DispatchQueue.main.async { tell?(now) }
+        }
+    }
+
+    private func startReload() {
+        reloadLength = max(0.1, hero?.reloadTime ?? 1.5)
+        reloading = reloadLength
+    }
+
+    private func leaveMark(_ point: SIMD3<Float>, _ normal: SIMD3<Float>) {
+        guard let marks = marks else { return }
+        let node = SCNNode(geometry: markShape)
+        node.simdPosition = point + normal * 3
+        node.simdOrientation = normal.z < -0.999
+            ? simd_quatf(angle: Float.pi, axis: SIMD3<Float>(0, 1, 0))
+            : simd_quatf(from: SIMD3<Float>(0, 0, 1), to: normal)
+        marks.addChildNode(node)
+        // Only the newest sixty stay.
+        if marks.childNodes.count > 60 { marks.childNodes.first?.removeFromParentNode() }
     }
 
     private func setSneaking(_ on: Bool) {
@@ -2076,6 +2341,11 @@ final class FlyView: SCNView {
     private let jumpButton = UIButton(type: .system)
     private let sneakButton = UIButton(type: .system)
     private let gunButton = UIButton(type: .system)
+    private let fireButton = UIButton(type: .system)
+    private let aimButton = UIButton(type: .system)
+    private let reloadButton = UIButton(type: .system)
+    private let crosshair = UILabel(frame: CGRect(x: 0, y: 0, width: 30, height: 30))
+    private var armed = false
 
     func addControls() {
         for (circle, fill) in [(ring, 0.12), (knob, 0.45)] {
@@ -2085,7 +2355,8 @@ final class FlyView: SCNView {
             addSubview(circle)
         }
         ring.layer.borderWidth = 2
-        for (button, title) in [(jumpButton, "Jump"), (sneakButton, "Sneak"), (gunButton, "No gun")] {
+        for (button, title) in [(jumpButton, "Jump"), (sneakButton, "Sneak"), (gunButton, "No gun"),
+                                (fireButton, "Fire"), (aimButton, "Aim"), (reloadButton, "Reload")] {
             button.setTitle(title, for: .normal)
             button.setTitleColor(.white, for: .normal)
             button.titleLabel?.font = .boldSystemFont(ofSize: 15)
@@ -2101,7 +2372,35 @@ final class FlyView: SCNView {
         sneakButton.addTarget(self, action: #selector(sneakDown), for: .touchDown)
         gunButton.addTarget(self, action: #selector(gunDown), for: .touchDown)
         gunButton.isHidden = pilot.hero?.guns.isEmpty != false
-        pilot.gunChanged = { [weak self] name in self?.gunButton.setTitle(name, for: .normal) }
+        gunButton.titleLabel?.numberOfLines = 2
+        gunButton.titleLabel?.textAlignment = .center
+        fireButton.frame.size = CGSize(width: 84, height: 84)
+        fireButton.layer.cornerRadius = 42
+        for button in [aimButton, reloadButton] {
+            button.frame.size = CGSize(width: 62, height: 62)
+            button.layer.cornerRadius = 31
+            button.titleLabel?.font = .boldSystemFont(ofSize: 13)
+        }
+        fireButton.addTarget(self, action: #selector(fireDown), for: .touchDown)
+        fireButton.addTarget(self, action: #selector(fireUp), for: [.touchUpInside, .touchUpOutside, .touchCancel])
+        // Dragging from Fire turns the camera, so you can track while shooting.
+        fireButton.addTarget(self, action: #selector(fireDragged(_:event:)), for: [.touchDragInside, .touchDragOutside])
+        aimButton.addTarget(self, action: #selector(aimDown), for: .touchDown)
+        reloadButton.addTarget(self, action: #selector(reloadDown), for: .touchDown)
+        crosshair.text = "+"
+        crosshair.textColor = .white
+        crosshair.textAlignment = .center
+        crosshair.font = .systemFont(ofSize: 26, weight: .light)
+        crosshair.isUserInteractionEnabled = false
+        addSubview(crosshair)
+        pilot.hudChanged = { [weak self] hud in
+            guard let self = self else { return }
+            self.gunButton.setTitle(hud.title, for: .normal)
+            self.aimButton.backgroundColor = hud.aiming ? UIColor.systemBlue : UIColor(white: 0, alpha: 0.35)
+            self.armed = hud.armed
+            self.refreshGunButtons()
+        }
+        refreshGunButtons()
         pilot.sneakChanged = { [weak self] on in
             self?.sneakButton.backgroundColor = on ? UIColor.systemBlue : UIColor(white: 0, alpha: 0.35)
         }
@@ -2111,12 +2410,39 @@ final class FlyView: SCNView {
     @objc private func jumpDown() { pilot.jumpPressed = true }
     @objc private func sneakDown() { pilot.sneakPressed = true }
     @objc private func gunDown() { pilot.gunPressed = true }
+    @objc private func fireDown() {
+        pilot.fireHeld = true
+        pilot.fireTapped = true
+    }
+    @objc private func fireUp() { pilot.fireHeld = false }
+    @objc private func aimDown() { pilot.aimToggled.toggle() }
+    @objc private func reloadDown() { pilot.reloadPressed = true }
+    @objc private func fireDragged(_ button: UIButton, event: UIEvent) {
+        guard let touch = event.touches(for: button)?.first else { return }
+        turn(touch)
+    }
+
+    private func turn(_ touch: UITouch) {
+        let point = touch.location(in: self)
+        let before = touch.previousLocation(in: self)
+        let speed = 0.006 * pilot.lookScale
+        pilot.yaw -= Float(point.x - before.x) * speed
+        pilot.pitch = max(-1.5, min(1.5, pilot.pitch - Float(point.y - before.y) * speed))
+    }
+
+    private func refreshGunButtons() {
+        for view in [fireButton, aimButton, reloadButton, crosshair] as [UIView] {
+            view.isHidden = !armed || !showButtons
+        }
+        if fireButton.isHidden { pilot.fireHeld = false }
+    }
 
     var showButtons = true {
         didSet {
             jumpButton.isHidden = !showButtons
             sneakButton.isHidden = !showButtons
             gunButton.isHidden = !showButtons || pilot.hero?.guns.isEmpty != false
+            refreshGunButtons()
         }
     }
 
@@ -2125,6 +2451,10 @@ final class FlyView: SCNView {
         jumpButton.center = CGPoint(x: bounds.width - 100, y: bounds.height - 105)
         sneakButton.center = CGPoint(x: bounds.width - 190, y: bounds.height - 80)
         gunButton.center = CGPoint(x: bounds.width - 100, y: bounds.height - 195)
+        fireButton.center = CGPoint(x: bounds.width - 195, y: bounds.height - 170)
+        aimButton.center = CGPoint(x: bounds.width - 285, y: bounds.height - 125)
+        reloadButton.center = CGPoint(x: bounds.width - 190, y: bounds.height - 265)
+        crosshair.center = CGPoint(x: bounds.midX, y: bounds.midY)
         if moveTouch == nil { restStick() }
     }
 
@@ -2169,9 +2499,7 @@ final class FlyView: SCNView {
                 // The ring lights up once you're running.
                 ring.layer.borderColor = far > 0.85 ? UIColor.systemYellow.cgColor : UIColor(white: 1, alpha: 0.5).cgColor
             } else if touch === lookTouch {
-                let before = touch.previousLocation(in: self)
-                pilot.yaw -= Float(point.x - before.x) * 0.006
-                pilot.pitch = max(-1.5, min(1.5, pilot.pitch - Float(point.y - before.y) * 0.006))
+                turn(touch)
             }
         }
     }
@@ -2208,6 +2536,9 @@ struct FlySceneView: UIViewRepresentable {
         view.pilot.solid = world.solid
         view.pilot.hero = world.hero
         view.addControls()
+        let marks = SCNNode()
+        world.scene.rootNode.addChildNode(marks)
+        view.pilot.marks = marks
         view.delegate = view.pilot
         view.rendersContinuously = true
         view.isPlaying = true
