@@ -847,14 +847,23 @@ final class CharacterModel: Identifiable {
         body.runAction(.repeatForever(action))
     }
 
-    func pose(_ clip: Clip, time: Float) {
+    // Where the right hand was after the last pose.
+    private(set) var hand: (rotation: simd_float3x3, position: SIMD3<Float>)?
+
+    func pose(_ clip: Clip, time: Float, upper: Clip? = nil, upperTime: Float = 0) {
         guard let animation = animation else { return }
         var turns = bones.map { $0.q }
         var moves = bones.map { $0.t }
-        for track in clip.tracks {
-            guard let value = try? animation.sample(track, fit: clip.fit, time: time, rest: bones[track.row]) else { continue }
-            turns[track.row] = value.q
-            moves[track.row] = value.t
+        // The upper-body clip goes second, so it wins for the bones it covers.
+        var layers: [(clip: Clip, time: Float)] = [(clip, time)]
+        if let upper = upper { layers.append((upper, upperTime)) }
+        for layer in layers {
+            for track in layer.clip.tracks {
+                guard let value = try? animation.sample(track, fit: layer.clip.fit, time: layer.time,
+                                                        rest: bones[track.row]) else { continue }
+                turns[track.row] = value.q
+                moves[track.row] = value.t
+            }
         }
 
         var rotations: [simd_float3x3] = []
@@ -873,6 +882,9 @@ final class CharacterModel: Identifiable {
             let skin = rotation * bone.restR.transpose
             matrices.append(skin)
             offsets.append(position - skin * bone.restT)
+        }
+        if let index = bones.firstIndex(where: { $0.name == "RIGHT_HAND" }) {
+            hand = (rotations[index], positions[index])
         }
 
         for part in parts {
@@ -992,6 +1004,12 @@ func closeUpParts(_ prm: [UInt8], _ chain: [Int]) throws -> [Int] {
 
 // MARK: - Hero
 
+struct Gun {
+    let name: String
+    let node: SCNNode
+    let isRifle: Bool  // held with both hands
+}
+
 final class Hero {
     private let model: CharacterModel
     private let stand: Clip?
@@ -1004,7 +1022,24 @@ final class Hero {
     private let sneakRun: Clip?
     private var playing = ""
     private var time: Float = 0
+    private var upperPlaying = ""
+    private var upperTime: Float = 0
+    private(set) var guns: [Gun] = []
+    private var held = -1  // -1 is empty hands
     var node: SCNNode { model.body }
+
+    func add(_ gun: Gun) {
+        gun.node.isHidden = true
+        node.addChildNode(gun.node)
+        guns.append(gun)
+    }
+
+    // Empty hands, then each gun in turn. Returns what's held now.
+    func nextGun() -> String {
+        held = held + 1 < guns.count ? held + 1 : -1
+        for (i, gun) in guns.enumerated() { gun.node.isHidden = i != held }
+        return held < 0 ? "No gun" : guns[held].name
+    }
 
     init(_ model: CharacterModel) {
         self.model = model
@@ -1043,7 +1078,40 @@ final class Hero {
         time += step * clip.ticksPerSecond * speed
         // A jump plays once and holds; everything else loops.
         time = motion == .jump ? min(time, Float(clip.length)) : time.truncatingRemainder(dividingBy: Float(clip.length))
-        model.pose(clip, time: time)
+        if held < 0 {
+            model.pose(clip, time: time)
+            return
+        }
+
+        let gun = guns[held]
+        var wantedUpper = "UB_Hold_Gun"
+        if gun.isRifle {
+            wantedUpper = "UB_Hold_Rifle"
+            if motion == .run || motion == .sneakRun { wantedUpper = "UB_Run_Rifle" }
+            if motion == .sneak { wantedUpper = "UB_Hold_Rifle_Crouching" }
+        }
+        let upper = model.clips.first { $0.name == wantedUpper }
+        if let upper = upper {
+            if upper.name != upperPlaying {
+                upperPlaying = upper.name
+                upperTime = 0
+            }
+            upperTime = (upperTime + step * upper.ticksPerSecond * speed)
+                .truncatingRemainder(dividingBy: Float(upper.length))
+            // Arms that swing with the legs stay in step with them.
+            if upper.length == clip.length { upperTime = time }
+        }
+        model.pose(clip, time: time, upper: upper, upperTime: upperTime)
+
+        if let hand = model.hand {
+            // How the game's grip points line up with the hand bone.
+            let grip = simd_float3x3(rows: [SIMD3<Float>(0, 0, 1), SIMD3<Float>(1, 0, 0), SIMD3<Float>(0, 1, 0)])
+            let mirror = simd_float3x3(diagonal: SIMD3<Float>(1, 1, -1))  // the game's Z points the other way
+            let turn = mirror * (hand.rotation * grip) * mirror
+            gun.node.simdTransform = simd_float4x4(SIMD4<Float>(turn.columns.0, 0), SIMD4<Float>(turn.columns.1, 0),
+                                                   SIMD4<Float>(turn.columns.2, 0),
+                                                   SIMD4<Float>(hand.position.x, hand.position.y, -hand.position.z, 1))
+        }
     }
 }
 
@@ -1095,8 +1163,100 @@ func buildHero(_ prm: [UInt8], _ anm: [UInt8], _ tex: [UInt8], _ textures: [Int:
 
     let animation = try AnimationFile(anm)
     let clips = try animation.clips(for: first, bones: bones, rows: rows)
-    return Hero(CharacterModel(body: body, parts: parts, bones: bones, animation: animation,
-                               clips: clips, skipped: 0))
+    let hero = Hero(CharacterModel(body: body, parts: parts, bones: bones, animation: animation,
+                                   clips: clips, skipped: 0))
+    for (group, name, isRifle) in [("GunBeretta92", "Pistol", false), ("RifleKalasnikovAK2K", "AK", true)] {
+        if let node = try? buildGun(prm, tex, textures, objects, group) {
+            hero.add(Gun(name: name, node: node, isRifle: isRifle))
+        }
+    }
+    return hero
+}
+
+// A weapon in the level is a group holding its model and a "PosBox_Hand" marking the grip.
+// The result is measured from that grip.
+func buildGun(_ prm: [UInt8], _ tex: [UInt8], _ textures: [Int: Texture],
+              _ objects: [Placed], _ group: String) throws -> SCNNode? {
+    for (number, parent) in objects.enumerated() where parent.name == group {
+        let children = objects.filter { $0.parent == number }
+        guard let grip = children.first(where: { $0.name == "PosBox_Hand" }),
+              let model = children.first(where: { !$0.name.hasPrefix("PosBox") && $0.mesh > 0 }) else { continue }
+
+        let toGroup = parent.rotation.transpose
+        let turn = toGroup * model.rotation
+        let shift = toGroup * (model.position - parent.position)
+        let gripTurn = toGroup * grip.rotation
+        let gripShift = toGroup * (grip.position - parent.position)
+
+        // The chain holds copies for near and far. Keep the most detailed set.
+        var chain: [Int] = []
+        var entry = model.mesh
+        while entry > 0, entry + 0x7c <= prm.count, !chain.contains(entry), try prm.u32(entry) != 0x00010100 {
+            chain.append(entry)
+            entry = try prm.u32(entry + 0x08) & 0x01ffffff
+        }
+        var sizes: [Int: Int] = [:]
+        for part in chain {
+            let mask = try prm.u32(part + 0x30)
+            let points = try prm.u16(part + 0x0e)
+            sizes[mask, default: 0] += points
+        }
+        guard let best = sizes.max(by: { $0.value < $1.value })?.key else { continue }
+
+        let node = SCNNode()
+        for part in chain where try prm.u32(part + 0x30) == best {
+            let slot = try prm.u32(part + 0x04) & 0x7ff
+            guard let info = textures[slot] else { continue }
+            let count = try prm.u16(part + 0x0e)
+            let start = try prm.u32(part + 0x14)
+            var points: [SCNVector3] = []
+            var uvs: [CGPoint] = []
+            for i in 0..<count {
+                let o = start + 36 * i
+                let local = try prm.floats3(o)
+                let inGroup = turn * local + shift
+                let p = gripTurn.transpose * (inGroup - gripShift)
+                points.append(SCNVector3(p.x, p.y, -p.z))
+                let u = try prm.float(o + 28)
+                let v = try prm.float(o + 32)
+                uvs.append(CGPoint(x: CGFloat(u), y: CGFloat(v)))
+            }
+            var cursor = try prm.u32(part + 0x3c)
+            let strips = try prm.u16(cursor)
+            cursor += 2
+            var indices: [UInt16] = []
+            for _ in 0..<strips {
+                let length = try prm.u16(cursor)
+                cursor += 2
+                var strip: [Int] = []
+                for _ in 0..<length {
+                    let index = try prm.u16(cursor)
+                    guard index < count else { throw GameError("Bad triangle data.") }
+                    strip.append(index)
+                    cursor += 2
+                }
+                for j in 0..<max(0, length - 2) {
+                    let a = strip[j], b = strip[j + 1], c = strip[j + 2]
+                    if a == b || b == c || a == c { continue }
+                    indices.append(contentsOf: (j % 2 == 1 ? [b, a, c] : [a, b, c]).map { UInt16($0) })
+                }
+            }
+            let material = SCNMaterial()
+            material.lightingModel = .constant
+            material.isDoubleSided = true
+            material.diffuse.contents = try decodeTexture(tex, info)
+            material.diffuse.wrapS = .repeat
+            material.diffuse.wrapT = .repeat
+            material.multiply.contents = UIColor(white: 0.8, alpha: 1)
+            let shape = SCNGeometry(sources: [SCNGeometrySource(vertices: points),
+                                              SCNGeometrySource(textureCoordinates: uvs)],
+                                    elements: [SCNGeometryElement(indices: indices, primitiveType: .triangles)])
+            shape.materials = [material]
+            node.addChildNode(SCNNode(geometry: shape))
+        }
+        return node
+    }
+    return nil
 }
 
 // Character parts are PRM entries that start with the type word 0x00010100.
@@ -1725,6 +1885,9 @@ final class Pilot: NSObject, SCNSceneRendererDelegate {
     var jumpPressed = false
     var sneakPressed = false
     var sneakChanged: ((Bool) -> Void)?
+    var gunPressed = false
+    var gunChanged: ((String) -> Void)?
+    private var padGun = false
     private var sneaking = false
     private var jumping = false
     private var height: Float = 160  // camera height above the feet
@@ -1757,6 +1920,15 @@ final class Pilot: NSObject, SCNSceneRendererDelegate {
             if pad.buttonB.isPressed, !padSneak { sneakPressed = true }
             padJump = pad.buttonA.isPressed
             padSneak = pad.buttonB.isPressed
+            if pad.buttonY.isPressed, !padGun { gunPressed = true }
+            padGun = pad.buttonY.isPressed
+        }
+        if gunPressed {
+            gunPressed = false
+            if let name = hero?.nextGun() {
+                let tell = gunChanged
+                DispatchQueue.main.async { tell?(name) }
+            }
         }
         if sneakPressed {
             sneakPressed = false
@@ -1903,6 +2075,7 @@ final class FlyView: SCNView {
     private let knob = UIView(frame: CGRect(x: 0, y: 0, width: 52, height: 52))
     private let jumpButton = UIButton(type: .system)
     private let sneakButton = UIButton(type: .system)
+    private let gunButton = UIButton(type: .system)
 
     func addControls() {
         for (circle, fill) in [(ring, 0.12), (knob, 0.45)] {
@@ -1912,7 +2085,7 @@ final class FlyView: SCNView {
             addSubview(circle)
         }
         ring.layer.borderWidth = 2
-        for (button, title) in [(jumpButton, "Jump"), (sneakButton, "Sneak")] {
+        for (button, title) in [(jumpButton, "Jump"), (sneakButton, "Sneak"), (gunButton, "No gun")] {
             button.setTitle(title, for: .normal)
             button.setTitleColor(.white, for: .normal)
             button.titleLabel?.font = .boldSystemFont(ofSize: 15)
@@ -1926,6 +2099,9 @@ final class FlyView: SCNView {
         // React as the finger lands, not when it lifts.
         jumpButton.addTarget(self, action: #selector(jumpDown), for: .touchDown)
         sneakButton.addTarget(self, action: #selector(sneakDown), for: .touchDown)
+        gunButton.addTarget(self, action: #selector(gunDown), for: .touchDown)
+        gunButton.isHidden = pilot.hero?.guns.isEmpty != false
+        pilot.gunChanged = { [weak self] name in self?.gunButton.setTitle(name, for: .normal) }
         pilot.sneakChanged = { [weak self] on in
             self?.sneakButton.backgroundColor = on ? UIColor.systemBlue : UIColor(white: 0, alpha: 0.35)
         }
@@ -1934,11 +2110,13 @@ final class FlyView: SCNView {
 
     @objc private func jumpDown() { pilot.jumpPressed = true }
     @objc private func sneakDown() { pilot.sneakPressed = true }
+    @objc private func gunDown() { pilot.gunPressed = true }
 
     var showButtons = true {
         didSet {
             jumpButton.isHidden = !showButtons
             sneakButton.isHidden = !showButtons
+            gunButton.isHidden = !showButtons || pilot.hero?.guns.isEmpty != false
         }
     }
 
@@ -1946,6 +2124,7 @@ final class FlyView: SCNView {
         super.layoutSubviews()
         jumpButton.center = CGPoint(x: bounds.width - 100, y: bounds.height - 105)
         sneakButton.center = CGPoint(x: bounds.width - 190, y: bounds.height - 80)
+        gunButton.center = CGPoint(x: bounds.width - 100, y: bounds.height - 195)
         if moveTouch == nil { restStick() }
     }
 
@@ -2023,12 +2202,12 @@ struct FlySceneView: UIViewRepresentable {
 
     func makeUIView(context: Context) -> FlyView {
         let view = FlyView(frame: .zero)
-        view.addControls()
         view.scene = world.scene
         view.pointOfView = world.camera
         view.isMultipleTouchEnabled = true
         view.pilot.solid = world.solid
         view.pilot.hero = world.hero
+        view.addControls()
         view.delegate = view.pilot
         view.rendersContinuously = true
         view.isPlaying = true
