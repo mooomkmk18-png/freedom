@@ -1,7 +1,8 @@
-// Freedom v0.9: walk around levels, view textures and animated characters, all from your own game files.
+// Freedom v0.16: walk around levels, view textures and animated characters, all from your own game files.
 // ZIP/TEX/PRM/ANM layout and skinning math follows the MIT-licensed decoders in github.com/kaustubhxd/ReFreedomFighters.
 import SwiftUI
 import SceneKit
+import Metal
 import GameController
 import simd
 
@@ -1021,6 +1022,7 @@ struct Gun {
     let node: SCNNode
     let isRifle: Bool  // held with both hands
     let magazine: Int
+    let spare: Int  // rounds carried besides the magazine, at the start
     let delay: Float  // seconds between shots
     let automatic: Bool  // keeps firing while the button is down
 }
@@ -1042,6 +1044,12 @@ final class Hero {
     private(set) var guns: [Gun] = []
     private var held = -1  // -1 is empty hands
     private var rounds: [Int] = []
+    private var spares: [Int] = []
+    var heldIndex: Int { held }
+    var spare: Int {
+        get { held < 0 ? 0 : spares[held] }
+        set { if held >= 0 { spares[held] = newValue } }
+    }
     private var back: Clip?
     private var left: Clip?
     private var right: Clip?
@@ -1076,13 +1084,18 @@ final class Hero {
         node.addChildNode(gun.node)
         guns.append(gun)
         rounds.append(gun.magazine)
+        spares.append(gun.spare)
     }
 
     // Empty hands, then each gun in turn. Returns what's held now.
-    func nextGun() -> String {
-        held = held + 1 < guns.count ? held + 1 : -1
+    func nextGun() {
+        select(held + 1 < guns.count ? held + 1 : -1)
+    }
+
+    func select(_ index: Int) {
+        guard index >= -1, index < guns.count else { return }
+        held = index
         for (i, gun) in guns.enumerated() { gun.node.isHidden = i != held }
-        return held < 0 ? "No gun" : guns[held].name
     }
 
     init(_ model: CharacterModel) {
@@ -1241,10 +1254,10 @@ func buildHero(_ prm: [UInt8], _ anm: [UInt8], _ tex: [UInt8], _ textures: [Int:
                                    clips: clips, skipped: 0))
     // Magazine sizes and fire rates are our own numbers, not the game's.
     if let node = try? buildGun(prm, tex, textures, objects, "GunBeretta92") {
-        hero.add(Gun(name: "Pistol", node: node, isRifle: false, magazine: 15, delay: 0.22, automatic: false))
+        hero.add(Gun(name: "Pistol", node: node, isRifle: false, magazine: 15, spare: 90, delay: 0.22, automatic: false))
     }
     if let node = try? buildGun(prm, tex, textures, objects, "RifleKalasnikovAK2K") {
-        hero.add(Gun(name: "AK", node: node, isRifle: true, magazine: 30, delay: 0.1, automatic: true))
+        hero.add(Gun(name: "AK", node: node, isRifle: true, magazine: 30, spare: 180, delay: 0.1, automatic: true))
     }
     return hero
 }
@@ -2247,8 +2260,11 @@ func buildWorld(_ url: URL, brightness: Float) throws -> LevelWorld {
 // What the on-screen controls need to know.
 struct Hud: Equatable {
     var armed = false
+    var held = -1
+    var rounds = 0
+    var spare = 0
     var aiming = false
-    var title = "No gun"
+    var title = "Hands"
     var hit = false
     var left = 0
     var total = 0
@@ -2268,7 +2284,11 @@ final class Pilot: NSObject, SCNSceneRendererDelegate {
     var sneakPressed = false
     var sneakChanged: ((Bool) -> Void)?
     var gunPressed = false
+    var picked: Int?  // chosen on the weapon wheel
+    var wheelByPad: ((Bool, CGFloat, CGFloat) -> Void)?
     private var padGun = false
+    private var padGunTime: Float = 0  // how long Y has been down
+    private var padWheelOpen = false
     private var padTrigger = false
     var aimToggled = false
     var fireHeld = false
@@ -2315,14 +2335,36 @@ final class Pilot: NSObject, SCNSceneRendererDelegate {
             let x = pad.leftThumbstick.xAxis.value, y = pad.leftThumbstick.yAxis.value
             if hypot(x, y) > 0.15 { stick = CGPoint(x: CGFloat(x), y: CGFloat(-y)) }
             let lookX = pad.rightThumbstick.xAxis.value, lookY = pad.rightThumbstick.yAxis.value
-            if abs(lookX) > 0.15 { yaw -= lookX * 2.8 * step }
-            if abs(lookY) > 0.15 { pitch = max(-1.5, min(1.5, pitch + lookY * 2.0 * step)) }
+            // With the wheel open the right stick picks a weapon instead of looking.
+            if !padWheelOpen {
+                if abs(lookX) > 0.15 { yaw -= lookX * 2.8 * step }
+                if abs(lookY) > 0.15 { pitch = max(-1.5, min(1.5, pitch + lookY * 2.0 * step)) }
+            }
             if pad.buttonA.isPressed, !padJump { jumpPressed = true }
             if pad.buttonB.isPressed, !padSneak { sneakPressed = true }
             padJump = pad.buttonA.isPressed
             padSneak = pad.buttonB.isPressed
-            if pad.buttonY.isPressed, !padGun { gunPressed = true }
-            padGun = pad.buttonY.isPressed
+            // Tap Y for the next weapon, hold it for the wheel.
+            let gunDown = pad.buttonY.isPressed && !flying
+            if gunDown {
+                padGunTime += step
+                if padGunTime > 0.25 {
+                    padWheelOpen = true
+                    let tell = wheelByPad
+                    let x = CGFloat(lookX), y = CGFloat(-lookY)
+                    DispatchQueue.main.async { tell?(true, x, y) }
+                }
+            } else if padGun {
+                if padWheelOpen {
+                    padWheelOpen = false
+                    let tell = wheelByPad
+                    DispatchQueue.main.async { tell?(false, 0, 0) }
+                } else if !flying {
+                    gunPressed = true
+                }
+                padGunTime = 0
+            }
+            padGun = gunDown
             padAim = pad.leftTrigger.isPressed
             padFire = pad.rightTrigger.isPressed
             if padFire, !padTrigger { fireTapped = true }
@@ -2333,8 +2375,18 @@ final class Pilot: NSObject, SCNSceneRendererDelegate {
             gunPressed = false
             reloading = 0
             armsUp = 0
-            _ = hero?.nextGun()
+            hero?.nextGun()
             if hero?.gun == nil { aimToggled = false }
+        }
+        if let pick = picked {
+            picked = nil
+            // Picking what you already hold leaves a reload running.
+            if let hero = hero, pick != hero.heldIndex {
+                reloading = 0
+                armsUp = 0
+                hero.select(pick)
+                if hero.gun == nil { aimToggled = false }
+            }
         }
         if sneakPressed {
             sneakPressed = false
@@ -2359,15 +2411,17 @@ final class Pilot: NSObject, SCNSceneRendererDelegate {
                 reloading -= step
                 if reloading <= 0 {
                     reloading = 0
-                    hero.loaded = gun.magazine
+                    let take = min(gun.magazine - hero.loaded, hero.spare)
+                    hero.loaded += take
+                    hero.spare -= take
                 }
             } else {
                 let trigger = fireTapped || (gun.automatic && (fireHeld || padFire))
-                if reloadPressed, hero.loaded < gun.magazine {
+                if reloadPressed, hero.loaded < gun.magazine, hero.spare > 0 {
                     startReload()
                 } else if trigger, cooldown == 0 {
                     if hero.loaded == 0 {
-                        startReload()
+                        if hero.spare > 0 { startReload() }
                     } else {
                         hero.loaded -= 1
                         cooldown = gun.delay
@@ -2520,10 +2574,12 @@ final class Pilot: NSObject, SCNSceneRendererDelegate {
 
         var now = Hud()
         if let gun = gun, let hero = hero {
-            now = Hud(armed: true, aiming: aiming,
-                      title: gun.name + "\n" + (reloading > 0 ? "..." : String(hero.loaded)))
+            now = Hud(armed: true, held: hero.heldIndex, rounds: hero.loaded, spare: hero.spare, aiming: aiming,
+                      title: reloading > 0 ? "..." : "\(hero.loaded) / \(hero.spare)")
         } else {
-            now.title = hero?.gun?.name ?? "No gun"
+            // Flying, or empty hands.
+            now.held = hero?.heldIndex ?? -1
+            now.title = hero?.gun?.name ?? "Hands"
         }
         now.hit = hitLeft > 0
         now.left = soldiers.filter { $0.alive }.count
@@ -2593,6 +2649,116 @@ final class Pilot: NSObject, SCNSceneRendererDelegate {
     }
 }
 
+// A side view of a gun, drawn from the player's own model, muzzle to the left.
+func weaponIcon(_ gun: SCNNode) -> UIImage? {
+    let copy = gun.clone()
+    copy.isHidden = false
+    copy.simdTransform = matrix_identity_float4x4
+    let muzzle = copy.childNode(withName: "flash", recursively: false)
+    let tip = muzzle?.simdPosition
+    muzzle?.removeFromParentNode()
+
+    var low = SIMD3<Float>(repeating: .greatestFiniteMagnitude)
+    var high = -low
+    for child in copy.childNodes where child.geometry != nil {
+        let box = child.boundingBox
+        low = simd_min(low, SIMD3<Float>(box.min))
+        high = simd_max(high, SIMD3<Float>(box.max))
+    }
+    if low.x > high.x { return nil }
+    let size = high - low
+    let middle = (low + high) / 2
+    // Longest side is the barrel, the next one is the height.
+    let order = [0, 1, 2].sorted { size[$0] > size[$1] }
+    // The muzzle is in front of the grip and above it.
+    let towards = tip ?? middle
+    var left = SIMD3<Float>(0, 0, 0)
+    var up = SIMD3<Float>(0, 0, 0)
+    left[order[0]] = towards[order[0]] < 0 ? 1 : -1
+    up[order[1]] = towards[order[1]] < 0 ? -1 : 1
+    let turn = simd_float3x3(rows: [left, up, simd_cross(left, up)])
+    let shift = -(turn * middle)
+    let holder = SCNNode()
+    holder.simdTransform = simd_float4x4(SIMD4<Float>(turn.columns.0, 0), SIMD4<Float>(turn.columns.1, 0),
+                                         SIMD4<Float>(turn.columns.2, 0), SIMD4<Float>(shift, 1))
+    holder.addChildNode(copy)
+
+    let width: CGFloat = 264, height: CGFloat = 120
+    let camera = SCNCamera()
+    camera.usesOrthographicProjection = true
+    camera.orthographicScale = Double(max(size[order[1]] / 2, size[order[0]] / 2 * Float(height / width))) * 1.12
+    camera.zNear = 1
+    camera.zFar = Double(size[order[0]]) * 8
+    let eye = SCNNode()
+    eye.camera = camera
+    eye.simdPosition = SIMD3<Float>(0, 0, size[order[0]] * 3)
+    let scene = SCNScene()
+    scene.rootNode.addChildNode(holder)
+    scene.rootNode.addChildNode(eye)
+
+    let renderer = SCNRenderer(device: MTLCreateSystemDefaultDevice(), options: nil)
+    renderer.scene = scene
+    renderer.pointOfView = eye
+    return renderer.snapshot(atTime: 0, with: CGSize(width: width, height: height), antialiasingMode: .multisampling4X)
+}
+
+// The game's weapon wheel: eight places around a small centre with the ammo count.
+final class WeaponWheel: UIView {
+    private var slices: [CAShapeLayer] = []
+    private var pictures: [UIImageView] = []
+    private let count = UILabel(frame: CGRect(x: 0, y: 0, width: 80, height: 24))
+    private(set) var lit: Int?
+
+    override init(frame: CGRect) {
+        super.init(frame: CGRect(x: 0, y: 0, width: 280, height: 280))
+        isUserInteractionEnabled = false
+        let middle = CGPoint(x: 140, y: 140)
+        for place in 0..<8 {
+            let angle = CGFloat(place) * CGFloat.pi / 4 - CGFloat.pi / 2
+            let path = UIBezierPath(arcCenter: middle, radius: 138, startAngle: angle - 0.37,
+                                    endAngle: angle + 0.37, clockwise: true)
+            path.addArc(withCenter: middle, radius: 47, startAngle: angle + 0.31,
+                        endAngle: angle - 0.31, clockwise: false)
+            path.close()
+            let slice = CAShapeLayer()
+            slice.path = path.cgPath
+            slice.strokeColor = UIColor(white: 1, alpha: 0.45).cgColor
+            slice.lineWidth = 2
+            layer.addSublayer(slice)
+            slices.append(slice)
+        }
+        for place in 0..<8 {
+            let angle = CGFloat(place) * CGFloat.pi / 4 - CGFloat.pi / 2
+            let picture = UIImageView(frame: CGRect(x: 0, y: 0, width: 66, height: 32))
+            picture.center = CGPoint(x: middle.x + cos(angle) * 100, y: middle.y + sin(angle) * 100)
+            picture.contentMode = .scaleAspectFit
+            picture.tintColor = .white
+            addSubview(picture)
+            pictures.append(picture)
+        }
+        count.center = middle
+        count.textAlignment = .center
+        count.textColor = .white
+        count.font = .boldSystemFont(ofSize: 17)
+        addSubview(count)
+        light(nil, "")
+    }
+
+    required init?(coder: NSCoder) { fatalError("not used") }
+
+    func setIcons(_ images: [UIImage?]) {
+        for (picture, image) in zip(pictures, images) { picture.image = image }
+    }
+
+    func light(_ place: Int?, _ text: String) {
+        lit = place
+        count.text = text
+        for (i, slice) in slices.enumerated() {
+            slice.fillColor = UIColor(white: i == place ? 1 : 0, alpha: i == place ? 0.3 : 0.4).cgColor
+        }
+    }
+}
+
 // Left half of the screen moves, right half looks, with buttons for jump and sneak.
 final class FlyView: SCNView {
     let pilot = Pilot()
@@ -2604,6 +2770,13 @@ final class FlyView: SCNView {
     private let jumpButton = UIButton(type: .system)
     private let sneakButton = UIButton(type: .system)
     private let gunButton = UIButton(type: .system)
+    private let gunIcon = UIImageView(frame: CGRect(x: 6, y: 4, width: 76, height: 38))
+    private let wheel = WeaponWheel(frame: .zero)
+    private var icons: [UIImage?] = []
+    private var slots: [Int?] = []  // what sits in each of the eight places
+    private var wheelStart = CGPoint.zero
+    private var latest = Hud()
+    private var seen: [Int: Int] = [:]  // rounds in each gun's magazine
     private let fireButton = UIButton(type: .system)
     private let aimButton = UIButton(type: .system)
     private let reloadButton = UIButton(type: .system)
@@ -2619,7 +2792,7 @@ final class FlyView: SCNView {
             addSubview(circle)
         }
         ring.layer.borderWidth = 2
-        for (button, title) in [(jumpButton, "Jump"), (sneakButton, "Sneak"), (gunButton, "No gun"),
+        for (button, title) in [(jumpButton, "Jump"), (sneakButton, "Sneak"), (gunButton, "Hands"),
                                 (fireButton, "Fire"), (aimButton, "Aim"), (reloadButton, "Reload")] {
             button.setTitle(title, for: .normal)
             button.setTitleColor(.white, for: .normal)
@@ -2634,10 +2807,42 @@ final class FlyView: SCNView {
         // React as the finger lands, not when it lifts.
         jumpButton.addTarget(self, action: #selector(jumpDown), for: .touchDown)
         sneakButton.addTarget(self, action: #selector(sneakDown), for: .touchDown)
-        gunButton.addTarget(self, action: #selector(gunDown), for: .touchDown)
+        gunButton.addTarget(self, action: #selector(gunTapped), for: .touchUpInside)
+        let hold = UILongPressGestureRecognizer(target: self, action: #selector(gunHeld(_:)))
+        hold.minimumPressDuration = 0.2
+        hold.allowableMovement = 200
+        gunButton.addGestureRecognizer(hold)
         gunButton.isHidden = pilot.hero?.guns.isEmpty != false
-        gunButton.titleLabel?.numberOfLines = 2
-        gunButton.titleLabel?.textAlignment = .center
+        // A box like the game's: the weapon's picture with its ammo underneath.
+        gunButton.frame.size = CGSize(width: 88, height: 62)
+        gunButton.layer.cornerRadius = 8
+        gunButton.contentVerticalAlignment = .bottom
+        gunButton.titleLabel?.font = .boldSystemFont(ofSize: 13)
+        gunIcon.contentMode = .scaleAspectFit
+        gunIcon.tintColor = .white
+        gunButton.addSubview(gunIcon)
+
+        let guns = pilot.hero?.guns ?? []
+        icons = guns.map { weaponIcon($0.node) }
+        // Same places as the game: long gun on top, sidearm at the bottom.
+        // Upper right is the game's wrench spot; empty hands go there for now.
+        slots = [guns.firstIndex { $0.isRifle }, -1, nil, nil,
+                 guns.firstIndex { !$0.isRifle }, nil, nil, nil]
+        wheel.setIcons(slots.map { slot -> UIImage? in
+            guard let slot = slot else { return nil }
+            return icon(slot)
+        })
+        wheel.isHidden = true
+        gunIcon.image = icon(-1)
+        pilot.wheelByPad = { [weak self] open, x, y in
+            guard let self = self else { return }
+            if !open {
+                self.closeWheel()
+            } else {
+                if self.wheel.isHidden { self.openWheel() }
+                if hypot(x, y) > 0.5 { self.aimWheel(x, y) }
+            }
+        }
         fireButton.frame.size = CGSize(width: 84, height: 84)
         fireButton.layer.cornerRadius = 42
         for button in [aimButton, reloadButton] {
@@ -2662,9 +2867,13 @@ final class FlyView: SCNView {
         counter.font = .boldSystemFont(ofSize: 13)
         counter.isUserInteractionEnabled = false
         addSubview(counter)
+        addSubview(wheel)
         pilot.hudChanged = { [weak self] hud in
             guard let self = self else { return }
+            self.latest = hud
+            if hud.armed { self.seen[hud.held] = hud.rounds }
             self.gunButton.setTitle(hud.title, for: .normal)
+            self.gunIcon.image = self.icon(hud.held)
             self.aimButton.backgroundColor = hud.aiming ? UIColor.systemBlue : UIColor(white: 0, alpha: 0.35)
             self.armed = hud.armed
             self.crosshair.textColor = hud.hit ? .red : .white
@@ -2680,7 +2889,55 @@ final class FlyView: SCNView {
 
     @objc private func jumpDown() { pilot.jumpPressed = true }
     @objc private func sneakDown() { pilot.sneakPressed = true }
-    @objc private func gunDown() { pilot.gunPressed = true }
+    @objc private func gunTapped() { pilot.gunPressed = true }
+
+    // Hold, slide towards a weapon, let go.
+    @objc private func gunHeld(_ hold: UILongPressGestureRecognizer) {
+        let point = hold.location(in: self)
+        switch hold.state {
+        case .began:
+            wheelStart = point
+            openWheel()
+        case .changed:
+            let x = point.x - wheelStart.x, y = point.y - wheelStart.y
+            if hypot(x, y) > 24 { self.aimWheel(x, y) }
+        case .ended:
+            closeWheel()
+        default:
+            wheel.isHidden = true
+        }
+    }
+
+    private func icon(_ held: Int) -> UIImage? {
+        held >= 0 && held < icons.count ? icons[held] : UIImage(systemName: "hand.raised.fill")
+    }
+
+    private func openWheel() {
+        guard !gunButton.isHidden else { return }
+        wheel.isHidden = false
+        light(slots.firstIndex { $0 == latest.held })
+    }
+
+    // x to the right, y downwards. Slot 0 is straight up, then clockwise.
+    private func aimWheel(_ x: CGFloat, _ y: CGFloat) {
+        let turn = atan2(x, -y) / (2 * CGFloat.pi)
+        light((Int((turn * 8).rounded()) + 8) % 8)
+    }
+
+    private func light(_ place: Int?) {
+        var text = ""
+        if let place = place, let slot = slots[place], slot >= 0, let guns = pilot.hero?.guns, slot < guns.count {
+            // Only the gun in hand is in the HUD, so remember the others as they were last seen.
+            text = String(seen[slot] ?? guns[slot].magazine)
+        }
+        wheel.light(place, text)
+    }
+
+    private func closeWheel() {
+        guard !wheel.isHidden else { return }
+        wheel.isHidden = true
+        if let place = wheel.lit, let slot = slots[place] { pilot.picked = slot }
+    }
     @objc private func fireDown() {
         pilot.fireHeld = true
         pilot.fireTapped = true
@@ -2713,6 +2970,7 @@ final class FlyView: SCNView {
             jumpButton.isHidden = !showButtons
             sneakButton.isHidden = !showButtons
             gunButton.isHidden = !showButtons || pilot.hero?.guns.isEmpty != false
+            if !showButtons { wheel.isHidden = true }
             refreshGunButtons()
         }
     }
@@ -2727,6 +2985,7 @@ final class FlyView: SCNView {
         reloadButton.center = CGPoint(x: bounds.width - 190, y: bounds.height - 265)
         crosshair.center = CGPoint(x: bounds.midX, y: bounds.midY)
         counter.center = CGPoint(x: bounds.midX, y: 62)
+        wheel.center = CGPoint(x: bounds.midX, y: bounds.midY)
         if moveTouch == nil { restStick() }
     }
 
