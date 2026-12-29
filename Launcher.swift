@@ -821,7 +821,8 @@ final class CharacterModel: Identifiable {
     let skipped: Int
     let body: SCNNode
     private let parts: [Part]
-    private let bones: [Bone]
+    let bones: [Bone]
+    private(set) var joints: [SIMD3<Float>] = []  // where each bone was in the last pose
     private let animation: AnimationFile?
 
     init(body: SCNNode, parts: [Part], bones: [Bone], animation: AnimationFile?, clips: [Clip], skipped: Int) {
@@ -896,6 +897,7 @@ final class CharacterModel: Identifiable {
         if let index = bones.firstIndex(where: { $0.name == "RIGHT_HAND" }) {
             hand = (rotations[index], positions[index])
         }
+        joints = positions
 
         for part in parts {
             var posed = part.points
@@ -1172,15 +1174,19 @@ final class Hero {
         }
 
         if let hand = model.hand {
-            // How the game's grip points line up with the hand bone.
-            let grip = simd_float3x3(rows: [SIMD3<Float>(0, 0, 1), SIMD3<Float>(1, 0, 0), SIMD3<Float>(0, 1, 0)])
-            let mirror = simd_float3x3(diagonal: SIMD3<Float>(1, 1, -1))  // the game's Z points the other way
-            let turn = mirror * (hand.rotation * grip) * mirror
-            gun.node.simdTransform = simd_float4x4(SIMD4<Float>(turn.columns.0, 0), SIMD4<Float>(turn.columns.1, 0),
-                                                   SIMD4<Float>(turn.columns.2, 0),
-                                                   SIMD4<Float>(hand.position.x, hand.position.y, -hand.position.z, 1))
+            gun.node.simdTransform = gripTransform(hand.rotation, hand.position)
         }
     }
+}
+
+// Where a gun goes for a given right hand.
+func gripTransform(_ rotation: simd_float3x3, _ position: SIMD3<Float>) -> simd_float4x4 {
+    // How the game's grip points line up with the hand bone.
+    let grip = simd_float3x3(rows: [SIMD3<Float>(0, 0, 1), SIMD3<Float>(1, 0, 0), SIMD3<Float>(0, 1, 0)])
+    let mirror = simd_float3x3(diagonal: SIMD3<Float>(1, 1, -1))  // the game's Z points the other way
+    let turn = mirror * (rotation * grip) * mirror
+    return simd_float4x4(SIMD4<Float>(turn.columns.0, 0), SIMD4<Float>(turn.columns.1, 0),
+                         SIMD4<Float>(turn.columns.2, 0), SIMD4<Float>(position.x, position.y, -position.z, 1))
 }
 
 // The skinned mesh hanging under the object called "Hero".
@@ -1370,6 +1376,221 @@ func buildGun(_ prm: [UInt8], _ tex: [UInt8], _ textures: [Int: Texture],
         return node
     }
     return nil
+}
+
+// MARK: - Soldiers
+
+final class Soldier {
+    let model: CharacterModel
+    let group: String  // the part of the mission he belongs to
+    private let gun: SCNNode?
+    private var health = 100
+    private var clip: Clip?
+    private var time: Float = 0
+    private var looping = true
+    private var waiting: Float = 0  // time not yet animated
+    private var finished = false  // lying dead, nothing left to move
+    var node: SCNNode { model.body }
+    var alive: Bool { health > 0 }
+
+    init(_ model: CharacterModel, gun: SCNNode?, group: String) {
+        self.model = model
+        self.gun = gun
+        self.group = group
+        if let gun = gun { model.body.addChildNode(gun) }
+        stand(start: Float.random(in: 0..<50))
+    }
+
+    private func find(_ names: [String]) -> Clip? {
+        for name in names {
+            if let found = model.clips.first(where: { $0.name.caseInsensitiveCompare(name) == .orderedSame }) {
+                return found
+            }
+        }
+        return nil
+    }
+
+    private func stand(start: Float) {
+        clip = find(gun != nil ? ["Stand_Relaxed_Rifle", "Stand_Tense_Rifle"] : ["Stand_Relaxed", "Stand_Tense"])
+        time = start
+        looping = true
+        pose()
+    }
+
+    private func pose() {
+        guard let clip = clip else { return }
+        let at = looping ? time.truncatingRemainder(dividingBy: Float(clip.length)) : min(time, Float(clip.length))
+        model.pose(clip, time: at)
+        if let gun = gun, let hand = model.hand { gun.simdTransform = gripTransform(hand.rotation, hand.position) }
+    }
+
+    func update(_ step: Float, far: Float) {
+        if finished { return }
+        waiting += step
+        // Skinning is the slow part: idle men move at a lower rate, distant ones rarely.
+        let busy = !looping
+        if waiting < (far > 4000 ? 0.5 : (busy ? 0.033 : 0.08)) { return }
+        guard let playing = clip else { return }
+        time += waiting * playing.ticksPerSecond
+        waiting = 0
+        if !looping, time >= Float(playing.length) {
+            if !alive {
+                time = Float(playing.length)
+                pose()
+                finished = true
+                return
+            }
+            // Got over the hit.
+            clip = find(["Stand_Alert", "Stand_Tense_Rifle", "Stand_Relaxed_Rifle"])
+            looping = true
+            time = 0
+        }
+        pose()
+    }
+
+    // The nearest part of him a bullet passes through: how far along the shot, and which bone.
+    func strike(_ start: SIMD3<Float>, _ direction: SIMD3<Float>) -> (distance: Float, bone: String)? {
+        if !alive { return nil }
+        let toCentre = node.simdPosition + SIMD3<Float>(0, 90, 0) - start
+        let along = simd_dot(toCentre, direction)
+        if along < 0 || simd_length(toCentre - direction * along) > 130 { return nil }
+
+        var best: (distance: Float, bone: String)?
+        let turn = node.simdOrientation
+        let joints = model.joints.map { joint -> SIMD3<Float> in
+            node.simdPosition + turn.act(SIMD3<Float>(joint.x, joint.y, -joint.z))
+        }
+        for (i, bone) in model.bones.enumerated() where i < joints.count && bone.parent >= 0 {
+            if model.bones[bone.parent].name == "GROUND" { continue }
+            let name = bone.name
+            let radius: Float = name.contains("HEAD") ? 15
+                : (name.contains("SPINE") || name.contains("PELVIS") || name.contains("NECK") ? 20 : 10)
+            for k in 0...4 {
+                let point = simd_mix(joints[bone.parent], joints[i], SIMD3<Float>(repeating: Float(k) / 4))
+                let d = simd_dot(point - start, direction)
+                if d > 0, simd_distance(point, start + direction * d) < radius, d < (best?.distance ?? .infinity) {
+                    best = (d, name)
+                }
+            }
+        }
+        return best
+    }
+
+    func hit(_ damage: Int, bone: String, from shooter: SIMD3<Float>) {
+        if !alive { return }
+        let head = bone.contains("HEAD")
+        health -= head ? damage * 3 : damage
+
+        let facing = node.simdOrientation.act(SIMD3<Float>(0, 0, 1))
+        let front = simd_dot(facing, shooter - node.simdPosition) > 0
+        var names: [String]
+        if health <= 0 {
+            names = front ? ["Die_Backwards", "Die_Backwards_01"] : ["Die_Forward", "Die_Forward_01"]
+            names.shuffle()
+            names.append("Die_On_Spot")
+        } else {
+            let way = front ? "Front" : "Back"
+            let side = bone.contains("LEFT") ? "Left" : "Right"
+            if ["LEG", "THIGH", "KNEE", "FOOT", "CALF"].contains(where: { bone.contains($0) }) {
+                names = ["Hit_Leg_\(way)_\(side)"]
+            } else if ["SHOULDER", "ARM", "HAND"].contains(where: { bone.contains($0) }) {
+                names = ["Hit_Shoulder_\(way)_\(side)"]
+            } else {
+                names = []
+            }
+            names.append("Hit_Torso_\(way)")
+        }
+        if let reaction = find(names) {
+            clip = reaction
+            time = 0
+            looping = false
+            waiting = 0
+        } else if health <= 0 {
+            node.isHidden = true
+            finished = true
+        }
+    }
+}
+
+// Everyone the level lists under "Bad" who has a body.
+func buildSoldiers(_ prm: [UInt8], _ anm: [UInt8], _ tex: [UInt8], _ textures: [Int: Texture],
+                   _ objects: [Placed], _ solid: Solid) throws -> [Soldier] {
+    let animation = try AnimationFile(anm)
+    let rifle = try? buildGun(prm, tex, textures, objects, "RifleKalasnikovAK2K")
+    var materials: [Int: SCNMaterial] = [:]
+    var known: [Int: (bones: [Bone], clips: [Clip])] = [:]
+    var taken = Set<Int>()
+    var soldiers: [Soldier] = []
+
+    for object in objects where object.parent >= 0 && object.mesh > 0 && object.mesh + 0xa0 <= prm.count {
+        let man = objects[object.parent]
+        if man.kind != 0x100001 || man.hidden || taken.contains(object.parent) { continue }
+        if try prm.u32(object.mesh) != 0x00010100 { continue }
+        var above = man.parent
+        var bad = false
+        var group = ""
+        while above >= 0 {
+            if objects[above].name == "Bad" {
+                bad = true
+                group = objects[above].parent >= 0 ? objects[objects[above].parent].name : "Bad"
+                break
+            }
+            above = objects[above].parent
+        }
+        if !bad { continue }
+
+        let first = object.mesh
+        var chain: [Int] = []
+        var entry = first
+        while entry > 0, entry + 0xa0 <= prm.count, !chain.contains(entry), try prm.u32(entry) == 0x00010100 {
+            chain.append(entry)
+            entry = try prm.u32(entry + 0x08) & 0x01ffffff
+        }
+        let (bones, rows) = try skeleton(prm, first)
+        if known[first] == nil {
+            let found = try animation.clips(for: first, bones: bones, rows: rows)
+            known[first] = (bones, found)
+        }
+        guard let shared = known[first] else { continue }
+
+        let body = SCNNode()
+        var parts: [Part] = []
+        for part in try closeUpParts(prm, chain) {
+            let id = try prm.u32(part + 0x04) & 0x7ff
+            let material = materials[id] ?? SCNMaterial()
+            if materials[id] == nil {
+                material.lightingModel = .constant
+                material.isDoubleSided = true
+                if let info = textures[id], let image = try? decodeTexture(tex, info) {
+                    material.diffuse.contents = image
+                } else {
+                    material.diffuse.contents = UIColor.gray
+                }
+                material.multiply.contents = UIColor(white: 0.8, alpha: 1)
+                materials[id] = material
+            }
+            let built = try readPart(prm, part, boneCount: bones.count, material: material)
+            body.addChildNode(built.node)
+            parts.append(built)
+        }
+        if parts.isEmpty { continue }
+
+        var feet = SIMD3<Float>(object.position.x, object.position.y, -object.position.z)
+        if let ground = solid.floorHeight(feet.x, feet.z, below: feet.y + 80) { feet.y = ground }
+        body.simdPosition = feet
+        // In the level's own space a character looks down -Z.
+        let facing = object.rotation * SIMD3<Float>(0, 0, -1)
+        body.simdEulerAngles = SIMD3<Float>(0, atan2(facing.x, -facing.z), 0)
+
+        let model = CharacterModel(body: body, parts: parts, bones: shared.bones, animation: animation,
+                                   clips: shared.clips, skipped: 0)
+        // Privates carry rifles; the military policeman doesn't.
+        let isPrivate = man.name.hasPrefix("Soldier")
+        let gun: SCNNode? = isPrivate ? rifle?.clone() : nil
+        soldiers.append(Soldier(model, gun: gun, group: group))
+        taken.insert(object.parent)
+    }
+    return soldiers
 }
 
 // Character parts are PRM entries that start with the type word 0x00010100.
@@ -1606,6 +1827,7 @@ final class LevelWorld {
     var spawns: [SpawnPoint] = []
     var triangles = 0
     var hero: Hero?
+    var soldiers: [Soldier] = []
 }
 
 struct Placed {
@@ -1996,6 +2218,23 @@ func buildWorld(_ url: URL, brightness: Float) throws -> LevelWorld {
         hero.node.isHidden = true
         world.scene.rootNode.addChildNode(hero.node)
     }
+    if let anm = try? unzip(url, suffix: ".anm"),
+       let soldiers = try? buildSoldiers(prm, anm, tex, textures, objects, world.solid) {
+        world.soldiers = soldiers
+        // A shortcut in Teleport to each bunch of them.
+        var listed = Set<String>()
+        for (i, soldier) in soldiers.enumerated() {
+            world.scene.rootNode.addChildNode(soldier.node)
+            if listed.insert(soldier.group).inserted {
+                let at = soldier.node.simdPosition
+                let ahead = soldier.node.simdOrientation.act(SIMD3<Float>(0, 0, 1))
+                let head = at + SIMD3<Float>(0, 120, 0)
+                let open = max(0, world.solid.reach(head, head + ahead * 450) * 450 - 60)
+                world.spawns.append(SpawnPoint(id: 1_000_000 + i, name: "Soldiers: \(soldier.group)",
+                                               position: head + ahead * open + SIMD3<Float>(0, 60, 0)))
+            }
+        }
+    }
     world.camera.camera = camera
     world.scene.rootNode.addChildNode(world.camera)
     world.scene.background.contents = UIColor(red: 0.65, green: 0.82, blue: 0.91, alpha: 1)
@@ -2010,6 +2249,9 @@ struct Hud: Equatable {
     var armed = false
     var aiming = false
     var title = "No gun"
+    var hit = false
+    var left = 0
+    var total = 0
 }
 
 final class Pilot: NSObject, SCNSceneRendererDelegate {
@@ -2034,6 +2276,8 @@ final class Pilot: NSObject, SCNSceneRendererDelegate {
     var reloadPressed = false
     var lookScale: Float = 1  // slower turning while aiming
     var marks: SCNNode?
+    var soldiers: [Soldier] = []
+    private var hitLeft: Float = 0  // how long the crosshair stays red
     var hudChanged: ((Hud) -> Void)?
     private var hud = Hud()
     private var cooldown: Float = 0
@@ -2105,6 +2349,10 @@ final class Pilot: NSObject, SCNSceneRendererDelegate {
         cooldown = max(0, cooldown - step)
         armsUp = max(0, armsUp - step)
         flashLeft = max(0, flashLeft - step)
+        hitLeft = max(0, hitLeft - step)
+        for soldier in soldiers {
+            soldier.update(step, far: simd_distance(soldier.node.simdPosition, camera.simdPosition))
+        }
         var shot = false
         if let gun = gun, let hero = hero {
             if reloading > 0 {
@@ -2251,7 +2499,19 @@ final class Pilot: NSObject, SCNSceneRendererDelegate {
             if shot {
                 // Start level with Chris, so things behind him don't catch the bullet.
                 let start = place + look * simd_distance(place, head)
-                if let hit = solid.shoot(from: start, along: look) {
+                let wall = solid.shoot(from: start, along: look)
+                var reach = wall.map { simd_distance(start, $0.point) } ?? Float.infinity
+                var target: (soldier: Soldier, bone: String)?
+                for soldier in soldiers {
+                    if let found = soldier.strike(start, look), found.distance < reach {
+                        reach = found.distance
+                        target = (soldier, found.bone)
+                    }
+                }
+                if let target = target {
+                    target.soldier.hit(gun?.name == "AK" ? 25 : 34, bone: target.bone, from: feet)
+                    hitLeft = 0.15
+                } else if let hit = wall {
                     leaveMark(hit.point, simd_dot(hit.normal, look) > 0 ? -hit.normal : hit.normal)
                 }
             }
@@ -2265,6 +2525,9 @@ final class Pilot: NSObject, SCNSceneRendererDelegate {
         } else {
             now.title = hero?.gun?.name ?? "No gun"
         }
+        now.hit = hitLeft > 0
+        now.left = soldiers.filter { $0.alive }.count
+        now.total = soldiers.count
         if now != hud {
             hud = now
             let tell = hudChanged
@@ -2346,6 +2609,7 @@ final class FlyView: SCNView {
     private let reloadButton = UIButton(type: .system)
     private let crosshair = UILabel(frame: CGRect(x: 0, y: 0, width: 30, height: 30))
     private var armed = false
+    private let counter = UILabel(frame: CGRect(x: 0, y: 0, width: 200, height: 20))
 
     func addControls() {
         for (circle, fill) in [(ring, 0.12), (knob, 0.45)] {
@@ -2393,11 +2657,18 @@ final class FlyView: SCNView {
         crosshair.font = .systemFont(ofSize: 26, weight: .light)
         crosshair.isUserInteractionEnabled = false
         addSubview(crosshair)
+        counter.textColor = .white
+        counter.textAlignment = .center
+        counter.font = .boldSystemFont(ofSize: 13)
+        counter.isUserInteractionEnabled = false
+        addSubview(counter)
         pilot.hudChanged = { [weak self] hud in
             guard let self = self else { return }
             self.gunButton.setTitle(hud.title, for: .normal)
             self.aimButton.backgroundColor = hud.aiming ? UIColor.systemBlue : UIColor(white: 0, alpha: 0.35)
             self.armed = hud.armed
+            self.crosshair.textColor = hud.hit ? .red : .white
+            self.counter.text = hud.total > 0 ? "Soldiers left: \(hud.left)/\(hud.total)" : ""
             self.refreshGunButtons()
         }
         refreshGunButtons()
@@ -2455,6 +2726,7 @@ final class FlyView: SCNView {
         aimButton.center = CGPoint(x: bounds.width - 285, y: bounds.height - 125)
         reloadButton.center = CGPoint(x: bounds.width - 190, y: bounds.height - 265)
         crosshair.center = CGPoint(x: bounds.midX, y: bounds.midY)
+        counter.center = CGPoint(x: bounds.midX, y: 62)
         if moveTouch == nil { restStick() }
     }
 
@@ -2539,6 +2811,7 @@ struct FlySceneView: UIViewRepresentable {
         let marks = SCNNode()
         world.scene.rootNode.addChildNode(marks)
         view.pilot.marks = marks
+        view.pilot.soldiers = world.soldiers
         view.delegate = view.pilot
         view.rendersContinuously = true
         view.isPlaying = true
