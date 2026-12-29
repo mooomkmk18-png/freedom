@@ -1,4 +1,4 @@
-// Freedom v0.16: walk around levels, view textures and animated characters, all from your own game files.
+// Freedom v0.18: walk around levels, view textures and animated characters, all from your own game files.
 // ZIP/TEX/PRM/ANM layout and skinning math follows the MIT-licensed decoders in github.com/kaustubhxd/ReFreedomFighters.
 import SwiftUI
 import SceneKit
@@ -1018,13 +1018,21 @@ func closeUpParts(_ prm: [UInt8], _ chain: [Int]) throws -> [Int] {
 // MARK: - Hero
 
 struct Gun {
+    enum Kind { case sidearm, long, melee, thrown }
     let name: String
     let node: SCNNode
-    let isRifle: Bool  // held with both hands
+    let kind: Kind
     let magazine: Int
     let spare: Int  // rounds carried besides the magazine, at the start
-    let delay: Float  // seconds between shots
-    let automatic: Bool  // keeps firing while the button is down
+    let delay: Float  // seconds between shots or swings
+    var automatic = false  // keeps firing while the button is down
+    var damage = 0  // per bullet, pellet, swing or burn
+    var pellets = 1
+    var oneByOne = false  // reloads a shell at a time
+    var aimClip = "UB_Aim_Gun"
+    var reload = "UB_Reload_Pistol"
+    var isRifle: Bool { kind == .long }  // held with both hands
+    var shoots: Bool { kind == .sidearm || kind == .long }
 }
 
 final class Hero {
@@ -1069,7 +1077,12 @@ final class Hero {
     }
 
     private func reloadClip(_ gun: Gun) -> Clip? {
-        clip(gun.isRifle ? "UB_Reload_Rifle" : "UB_Reload_Pistol")
+        clip(gun.reload) ?? clip(gun.isRifle ? "UB_Reload_Rifle" : "UB_Reload_Pistol")
+    }
+
+    // A thrown bottle leaves his hand until the next one comes out.
+    func showHeld(_ on: Bool) {
+        if held >= 0 { guns[held].node.isHidden = !on }
     }
 
     func flash(_ on: Bool) {
@@ -1120,7 +1133,8 @@ final class Hero {
     enum Motion { case stand, walk, run, fall, jump, sneak, sneakWalk, sneakRun, back, left, right, sneakBack }
 
     // "aim" is how far up or down you're pointing (radians); "reload" runs from 0 to 1.
-    func animate(_ motion: Motion, _ step: Float, speed: Float, aim: Float? = nil, reload: Float? = nil) {
+    func animate(_ motion: Motion, _ step: Float, speed: Float, aim: Float? = nil, reload: Float? = nil,
+                 action: Float? = nil) {
         let wanted: Clip?
         switch motion {
         case .stand: wanted = stand
@@ -1150,9 +1164,14 @@ final class Hero {
         }
 
         let gun = guns[held]
-        if let progress = reload, let upper = reloadClip(gun) {
+        if let progress = action, let upper = self.clip(gun.kind == .melee ? "UB_Punch_Baseballbat" : "UB_Throw") {
+            // A wrench swing or a bottle throw, played once.
             model.pose(clip, time: time, upper: upper, upperTime: progress * Float(upper.length - 1))
-        } else if let pitch = aim, let upper = self.clip(gun.isRifle ? "UB_Aim_Rifle" : "UB_Aim_Gun"),
+        } else if !gun.shoots {
+            model.pose(clip, time: time)
+        } else if let progress = reload, let upper = reloadClip(gun) {
+            model.pose(clip, time: time, upper: upper, upperTime: progress * Float(upper.length - 1))
+        } else if let pitch = aim, let upper = self.clip(gun.aimClip) ?? self.clip("UB_Aim_Rifle"),
                   upper.length > 292 {
             // The aim animation is a grid of poses. These frames face straight ahead,
             // each at the height (in degrees) written next to it.
@@ -1254,10 +1273,26 @@ func buildHero(_ prm: [UInt8], _ anm: [UInt8], _ tex: [UInt8], _ textures: [Int:
                                    clips: clips, skipped: 0))
     // Magazine sizes and fire rates are our own numbers, not the game's.
     if let node = try? buildGun(prm, tex, textures, objects, "GunBeretta92") {
-        hero.add(Gun(name: "Pistol", node: node, isRifle: false, magazine: 15, spare: 90, delay: 0.22, automatic: false))
+        hero.add(Gun(name: "Pistol", node: node, kind: .sidearm, magazine: 15, spare: 90, delay: 0.22, damage: 34))
     }
     if let node = try? buildGun(prm, tex, textures, objects, "RifleKalasnikovAK2K") {
-        hero.add(Gun(name: "AK", node: node, isRifle: true, magazine: 30, spare: 180, delay: 0.1, automatic: true))
+        hero.add(Gun(name: "AK", node: node, kind: .long, magazine: 30, spare: 180, delay: 0.1, automatic: true,
+                     damage: 25, aimClip: "UB_Aim_Rifle", reload: "UB_Reload_Rifle"))
+    }
+    // Shotgun and revolver counts are the ones on screen in the PC game.
+    if let node = try? buildGun(prm, tex, textures, objects, "RifleFranchiSpas12") {
+        hero.add(Gun(name: "Shotgun", node: node, kind: .long, magazine: 8, spare: 52, delay: 0.3, damage: 14,
+                     pellets: 8, oneByOne: true, aimClip: "UB_Aim_Pumpgun", reload: "UB_Reload_Pumpgun"))
+    }
+    if let node = try? buildGun(prm, tex, textures, objects, "Magnum44") {
+        hero.add(Gun(name: "Revolver", node: node, kind: .sidearm, magazine: 6, spare: 24, delay: 0.45, damage: 60,
+                     reload: "UB_Reload_Magnum"))
+    }
+    if let node = try? buildGun(prm, tex, textures, objects, "MonkeyWrench") {
+        hero.add(Gun(name: "Wrench", node: node, kind: .melee, magazine: 0, spare: 0, delay: 0.5, damage: 50))
+    }
+    if let node = try? buildGun(prm, tex, textures, objects, "Molotov") {
+        hero.add(Gun(name: "Molotov", node: node, kind: .thrown, magazine: 10, spare: 0, delay: 0.9, damage: 15))
     }
     return hero
 }
@@ -1328,8 +1363,14 @@ func buildGun(_ prm: [UInt8], _ tex: [UInt8], _ textures: [Int: Texture],
         }
         guard let best = sizes.max(by: { $0.value < $1.value })?.key else { continue }
 
+        // The bottle is in pieces with different masks, so take everything drawn up close.
+        var wanted: [Int] = []
+        for part in chain {
+            let mask = try prm.u32(part + 0x30)
+            if group == "Molotov" ? mask & 1 != 0 : mask == best { wanted.append(part) }
+        }
         let node = SCNNode()
-        for part in chain where try prm.u32(part + 0x30) == best {
+        for part in wanted {
             let slot = try prm.u32(part + 0x04) & 0x7ff
             guard let info = textures[slot] else { continue }
             let count = try prm.u16(part + 0x0e)
@@ -2296,6 +2337,11 @@ final class Pilot: NSObject, SCNSceneRendererDelegate {
     var reloadPressed = false
     var lookScale: Float = 1  // slower turning while aiming
     var marks: SCNNode?
+    private var action: Float = 0  // seconds left of a swing or throw
+    private var actionLength: Float = 1
+    private var struck = false  // the swing has landed, or the bottle has left
+    private var bottles: [(node: SCNNode, speed: SIMD3<Float>, age: Float)] = []
+    private var fires: [(node: SCNNode, place: SIMD3<Float>, left: Float, tick: Float, damage: Int)] = []
     var soldiers: [Soldier] = []
     private var hitLeft: Float = 0  // how long the crosshair stays red
     var hudChanged: ((Hud) -> Void)?
@@ -2306,6 +2352,12 @@ final class Pilot: NSObject, SCNSceneRendererDelegate {
     private var armsUp: Float = 0  // keeps the gun raised just after a shot
     private var flashLeft: Float = 0
     private var zoom: Float = 0
+    private let flameShape: SCNPlane = {
+        let plane = dotPlane(70, dotImage(UIColor(red: 1, green: 0.75, blue: 0.2, alpha: 0.9),
+                                          UIColor(red: 0.9, green: 0.2, blue: 0, alpha: 0)))
+        plane.firstMaterial?.blendMode = .add
+        return plane
+    }()
     private let markShape = dotPlane(7, dotImage(UIColor(white: 0.03, alpha: 0.95), UIColor(white: 0.1, alpha: 0)))
     private var sneaking = false
     private var jumping = false
@@ -2375,6 +2427,7 @@ final class Pilot: NSObject, SCNSceneRendererDelegate {
             gunPressed = false
             reloading = 0
             armsUp = 0
+            action = 0
             hero?.nextGun()
             if hero?.gun == nil { aimToggled = false }
         }
@@ -2384,6 +2437,7 @@ final class Pilot: NSObject, SCNSceneRendererDelegate {
             if let hero = hero, pick != hero.heldIndex {
                 reloading = 0
                 armsUp = 0
+                action = 0
                 hero.select(pick)
                 if hero.gun == nil { aimToggled = false }
             }
@@ -2397,7 +2451,7 @@ final class Pilot: NSObject, SCNSceneRendererDelegate {
 
         // Shooting
         let gun = flying ? nil : hero?.gun
-        let aiming = gun != nil && (aimToggled || padAim)
+        let aiming = gun != nil && gun?.kind != .melee && (aimToggled || padAim)
         cooldown = max(0, cooldown - step)
         armsUp = max(0, armsUp - step)
         flashLeft = max(0, flashLeft - step)
@@ -2406,32 +2460,58 @@ final class Pilot: NSObject, SCNSceneRendererDelegate {
             soldier.update(step, far: simd_distance(soldier.node.simdPosition, camera.simdPosition))
         }
         var shot = false
+        var swung = false
+        var thrown = false
         if let gun = gun, let hero = hero {
-            if reloading > 0 {
+            let pulled = fireTapped || (gun.automatic && (fireHeld || padFire))
+            // Firing stops a shell-by-shell reload.
+            if gun.oneByOne, fireTapped, hero.loaded > 0 { reloading = 0 }
+            if !gun.shoots {
+                if action > 0 {
+                    action = max(0, action - step)
+                    // Half way through is when it connects.
+                    if !struck, action <= actionLength / 2, gun.kind == .melee || hero.loaded > 0 {
+                        struck = true
+                        if gun.kind == .melee {
+                            swung = true
+                        } else {
+                            hero.loaded -= 1
+                            thrown = true
+                        }
+                    }
+                } else if pulled, cooldown == 0, gun.kind == .melee || hero.loaded > 0 {
+                    actionLength = gun.kind == .melee ? 0.34 : 0.64
+                    action = actionLength
+                    struck = false
+                    cooldown = gun.delay
+                    armsUp = gun.delay
+                }
+                // The next bottle only shows once the throw is over.
+                if gun.kind == .thrown { hero.showHeld(hero.loaded > 0 && !(struck && action > 0)) }
+            } else if reloading > 0 {
                 reloading -= step
                 if reloading <= 0 {
                     reloading = 0
-                    let take = min(gun.magazine - hero.loaded, hero.spare)
+                    let take = min(gun.oneByOne ? 1 : gun.magazine - hero.loaded, hero.spare)
                     hero.loaded += take
                     hero.spare -= take
+                    if gun.oneByOne, hero.loaded < gun.magazine, hero.spare > 0 { startReload() }
                 }
-            } else {
-                let trigger = fireTapped || (gun.automatic && (fireHeld || padFire))
-                if reloadPressed, hero.loaded < gun.magazine, hero.spare > 0 {
-                    startReload()
-                } else if trigger, cooldown == 0 {
-                    if hero.loaded == 0 {
-                        if hero.spare > 0 { startReload() }
-                    } else {
-                        hero.loaded -= 1
-                        cooldown = gun.delay
-                        armsUp = 0.8
-                        flashLeft = 0.05
-                        shot = true
-                    }
+            } else if reloadPressed, hero.loaded < gun.magazine, hero.spare > 0 {
+                startReload()
+            } else if pulled, cooldown == 0 {
+                if hero.loaded == 0 {
+                    if hero.spare > 0 { startReload() }
+                } else {
+                    hero.loaded -= 1
+                    cooldown = gun.delay
+                    armsUp = 0.8
+                    flashLeft = 0.05
+                    shot = true
                 }
             }
         }
+        burn(step)
         // A tap during the short gap between shots still counts.
         if gun == nil || cooldown == 0 || shot { fireTapped = false }
         reloadPressed = false
@@ -2545,37 +2625,40 @@ final class Pilot: NSObject, SCNSceneRendererDelegate {
                     motion = .walk
                 }
                 let progress: Float? = reloading > 0 ? 1 - reloading / reloadLength : nil
-                hero.animate(motion, step, speed: rate, aim: engaged ? pitch : nil, reload: progress)
+                let swing: Float? = action > 0 ? 1 - action / actionLength : nil
+                hero.animate(motion, step, speed: rate, aim: engaged ? pitch : nil, reload: progress, action: swing)
             }
             hero?.node.isHidden = !seeHero
             camera.simdPosition = place
 
-            if shot {
+            if shot, let gun = gun {
                 // Start level with Chris, so things behind him don't catch the bullet.
                 let start = place + look * simd_distance(place, head)
-                let wall = solid.shoot(from: start, along: look)
-                var reach = wall.map { simd_distance(start, $0.point) } ?? Float.infinity
-                var target: (soldier: Soldier, bone: String)?
-                for soldier in soldiers {
-                    if let found = soldier.strike(start, look), found.distance < reach {
-                        reach = found.distance
-                        target = (soldier, found.bone)
-                    }
-                }
-                if let target = target {
-                    target.soldier.hit(gun?.name == "AK" ? 25 : 34, bone: target.bone, from: feet)
-                    hitLeft = 0.15
-                } else if let hit = wall {
-                    leaveMark(hit.point, simd_dot(hit.normal, look) > 0 ? -hit.normal : hit.normal)
+                let spread: Float = gun.pellets > 1 ? 0.055 : 0
+                for _ in 0..<gun.pellets {
+                    let off = SIMD3<Float>(Float.random(in: -spread...spread), Float.random(in: -spread...spread),
+                                           Float.random(in: -spread...spread))
+                    fire(solid, start, simd_normalize(look + off), damage: gun.damage)
                 }
             }
+            if swung, let gun = gun { swing(solid, damage: gun.damage) }
+            if thrown, let gun = gun { throwBottle(look, held: gun) }
         }
         shown = camera.simdPosition
 
         var now = Hud()
         if let gun = gun, let hero = hero {
             now = Hud(armed: true, held: hero.heldIndex, rounds: hero.loaded, spare: hero.spare, aiming: aiming,
-                      title: reloading > 0 ? "..." : "\(hero.loaded) / \(hero.spare)")
+                      title: "")
+            if gun.kind == .melee {
+                now.title = gun.name
+            } else if gun.kind == .thrown {
+                now.title = String(hero.loaded)
+            } else if reloading > 0, !gun.oneByOne {
+                now.title = "..."
+            } else {
+                now.title = "\(hero.loaded) / \(hero.spare)"
+            }
         } else {
             // Flying, or empty hands.
             now.held = hero?.heldIndex ?? -1
@@ -2591,8 +2674,131 @@ final class Pilot: NSObject, SCNSceneRendererDelegate {
         }
     }
 
+    // One bullet or pellet.
+    private func fire(_ solid: Solid, _ start: SIMD3<Float>, _ direction: SIMD3<Float>, damage: Int) {
+        let wall = solid.shoot(from: start, along: direction)
+        var reach = wall.map { simd_distance(start, $0.point) } ?? Float.infinity
+        var target: (soldier: Soldier, bone: String)?
+        for soldier in soldiers {
+            if let found = soldier.strike(start, direction), found.distance < reach {
+                reach = found.distance
+                target = (soldier, found.bone)
+            }
+        }
+        if let target = target {
+            target.soldier.hit(damage, bone: target.bone, from: feet)
+            hitLeft = 0.15
+        } else if let hit = wall {
+            leaveMark(hit.point, simd_dot(hit.normal, direction) > 0 ? -hit.normal : hit.normal)
+        }
+    }
+
+    // The wrench hits the closest man in front of you.
+    private func swing(_ solid: Solid, damage: Int) {
+        let forward = SIMD3<Float>(-sin(yaw), 0, -cos(yaw))
+        let chest = feet + SIMD3<Float>(0, 110, 0)
+        var target: Soldier?
+        var closest: Float = 180
+        for soldier in soldiers where soldier.alive {
+            let to = soldier.node.simdPosition - feet
+            let flat = SIMD3<Float>(to.x, 0, to.z)
+            let far = simd_length(flat)
+            if far < closest, abs(to.y) < 120, simd_dot(flat, forward) > far * 0.55,
+               solid.reach(chest, soldier.node.simdPosition + SIMD3<Float>(0, 110, 0)) >= 1 {
+                closest = far
+                target = soldier
+            }
+        }
+        if let target = target {
+            target.hit(damage, bone: "SPINE", from: feet)
+            hitLeft = 0.15
+        }
+    }
+
+    private func throwBottle(_ look: SIMD3<Float>, held: Gun) {
+        guard let world = marks?.parent else { return }
+        let node = held.node.clone()
+        node.isHidden = false
+        let forward = SIMD3<Float>(-sin(yaw), 0, -cos(yaw))
+        let right = SIMD3<Float>(cos(yaw), 0, -sin(yaw))
+        // Start at his hand, unless a wall is in between.
+        let head = feet + SIMD3<Float>(0, 150, 0)
+        let ahead: SIMD3<Float> = forward * 40 + right * 20
+        let clear = (solid?.reach(head, head + ahead) ?? 1) >= 1
+        node.simdPosition = clear ? head + ahead : head
+        world.addChildNode(node)
+        bottles.append((node, look * 1100 + SIMD3<Float>(0, 250, 0), 0))
+    }
+
+    // Flying bottles and the fires they leave.
+    private func burn(_ step: Float) {
+        guard let solid = solid else { return }
+        for i in bottles.indices.reversed() {
+            var bottle = bottles[i]
+            let from = bottle.node.simdPosition
+            bottle.speed.y -= 1200 * step
+            bottle.age += step
+            let to = from + bottle.speed * step
+            let part = solid.reach(from, to)
+            let onMan = soldiers.contains {
+                $0.alive && simd_distance($0.node.simdPosition + SIMD3<Float>(0, 90, 0), to) < 60
+            }
+            if part < 1 || onMan || bottle.age > 4 {
+                // Just short of what it hit, then down to the floor.
+                let hit = from + (to - from) * max(0, min(1, part) - 0.05)
+                let ground = solid.floorHeight(hit.x, hit.z, below: hit.y + 20) ?? hit.y
+                startFire(SIMD3<Float>(hit.x, ground, hit.z))
+                bottle.node.removeFromParentNode()
+                bottles.remove(at: i)
+            } else {
+                bottle.node.simdPosition = to
+                bottle.node.simdEulerAngles += SIMD3<Float>(step * 9, 0, 0)
+                bottles[i] = bottle
+            }
+        }
+        for i in fires.indices.reversed() {
+            fires[i].left -= step
+            fires[i].tick -= step
+            for flame in fires[i].node.childNodes {
+                let size = Float.random(in: 0.7...1.3) * min(1, max(0, fires[i].left))
+                flame.simdScale = SIMD3<Float>(size, size * 1.5, size)
+            }
+            if fires[i].tick <= 0 {
+                fires[i].tick = 0.5
+                for soldier in soldiers where soldier.alive {
+                    let to = soldier.node.simdPosition - fires[i].place
+                    let low = fires[i].place + SIMD3<Float>(0, 60, 0)
+                    let body = soldier.node.simdPosition + SIMD3<Float>(0, 90, 0)
+                    if hypot(to.x, to.z) < 170, abs(to.y) < 150, solid.reach(low, body) >= 1 {
+                        soldier.hit(fires[i].damage, bone: "SPINE", from: fires[i].place)
+                    }
+                }
+            }
+            if fires[i].left <= 0 {
+                fires[i].node.removeFromParentNode()
+                fires.remove(at: i)
+            }
+        }
+    }
+
+    private func startFire(_ place: SIMD3<Float>) {
+        guard let world = marks?.parent else { return }
+        let fire = SCNNode()
+        fire.simdPosition = place
+        for i in 0..<22 {
+            let angle = Float(i) * 2.4  // spreads them evenly over a circle
+            let out = 150 * (Float(i) / 22).squareRoot()
+            let flame = SCNNode(geometry: flameShape)
+            flame.simdPosition = SIMD3<Float>(cos(angle) * out, 30, sin(angle) * out)
+            flame.constraints = [SCNBillboardConstraint()]
+            fire.addChildNode(flame)
+        }
+        world.addChildNode(fire)
+        fires.append((fire, place, 6, 0, 15))
+    }
+
     private func startReload() {
-        reloadLength = max(0.1, hero?.reloadTime ?? 1.5)
+        reloadLength = hero?.gun?.oneByOne == true ? 0.32 : max(0.1, hero?.reloadTime ?? 1.5)
         reloading = reloadLength
     }
 
@@ -2759,11 +2965,10 @@ final class WeaponWheel: UIView {
     }
 }
 
-// Left half of the screen moves, right half looks, with buttons for jump and sneak.
+// The joystick stays in its corner; dragging anywhere else looks around. Plus the buttons.
 final class FlyView: SCNView {
     let pilot = Pilot()
     private var moveTouch: UITouch?
-    private var moveStart = CGPoint.zero
     private var lookTouch: UITouch?
     private let ring = UIView(frame: CGRect(x: 0, y: 0, width: 120, height: 120))
     private let knob = UIView(frame: CGRect(x: 0, y: 0, width: 52, height: 52))
@@ -2824,10 +3029,13 @@ final class FlyView: SCNView {
 
         let guns = pilot.hero?.guns ?? []
         icons = guns.map { weaponIcon($0.node) }
-        // Same places as the game: long gun on top, sidearm at the bottom.
-        // Upper right is the game's wrench spot; empty hands go there for now.
-        slots = [guns.firstIndex { $0.isRifle }, -1, nil, nil,
-                 guns.firstIndex { !$0.isRifle }, nil, nil, nil]
+        // Places as in the game: shotgun on top, then wrench, Molotov, (medkit), revolver.
+        // The game lets you carry one long gun. Here the AK and pistol get the spare places to test.
+        let places: [String?] = ["Shotgun", "Wrench", "Molotov", "Hands", "Revolver", "Pistol", nil, "AK"]
+        slots = places.map { name -> Int? in
+            if name == "Hands" { return -1 }
+            return guns.firstIndex { $0.name == name }
+        }
         wheel.setIcons(slots.map { slot -> UIImage? in
             guard let slot = slot else { return nil }
             return icon(slot)
@@ -2926,7 +3134,8 @@ final class FlyView: SCNView {
 
     private func light(_ place: Int?) {
         var text = ""
-        if let place = place, let slot = slots[place], slot >= 0, let guns = pilot.hero?.guns, slot < guns.count {
+        if let place = place, let slot = slots[place], slot >= 0, let guns = pilot.hero?.guns, slot < guns.count,
+           guns[slot].kind != .melee {
             // Only the gun in hand is in the HUD, so remember the others as they were last seen.
             text = String(seen[slot] ?? guns[slot].magazine)
         }
@@ -3001,13 +3210,12 @@ final class FlyView: SCNView {
     override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
         for touch in touches {
             let point = touch.location(in: self)
-            if point.x < bounds.width / 2, moveTouch == nil {
+            // Only a touch on or right around the joystick moves. It never jumps to your thumb.
+            if moveTouch == nil, hypot(point.x - ring.center.x, point.y - ring.center.y) < 105 {
                 moveTouch = touch
-                moveStart = point
-                ring.center = point
-                knob.center = point
                 ring.alpha = 1
                 knob.alpha = 1
+                steer(point)
             } else if lookTouch == nil {
                 lookTouch = touch
             }
@@ -3016,23 +3224,27 @@ final class FlyView: SCNView {
 
     override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent?) {
         for touch in touches {
-            let point = touch.location(in: self)
             if touch === moveTouch {
-                var x = (point.x - moveStart.x) / 60
-                var y = (point.y - moveStart.y) / 60
-                let far = hypot(x, y)
-                if far > 1 {
-                    x /= far
-                    y /= far
-                }
-                pilot.move = CGPoint(x: x, y: y)
-                knob.center = CGPoint(x: moveStart.x + x * 60, y: moveStart.y + y * 60)
-                // The ring lights up once you're running.
-                ring.layer.borderColor = far > 0.85 ? UIColor.systemYellow.cgColor : UIColor(white: 1, alpha: 0.5).cgColor
+                steer(touch.location(in: self))
             } else if touch === lookTouch {
                 turn(touch)
             }
         }
+    }
+
+    // How far the thumb is from the middle of the joystick.
+    private func steer(_ point: CGPoint) {
+        var x = (point.x - ring.center.x) / 60
+        var y = (point.y - ring.center.y) / 60
+        let far = hypot(x, y)
+        if far > 1 {
+            x /= far
+            y /= far
+        }
+        pilot.move = CGPoint(x: x, y: y)
+        knob.center = CGPoint(x: ring.center.x + x * 60, y: ring.center.y + y * 60)
+        // The ring lights up once you're running.
+        ring.layer.borderColor = far > 0.85 ? UIColor.systemYellow.cgColor : UIColor(white: 1, alpha: 0.5).cgColor
     }
 
     override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) { release(touches) }
