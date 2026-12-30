@@ -1,4 +1,4 @@
-// Freedom v0.19: walk around levels, view textures and animated characters, all from your own game files.
+// Freedom v0.20: walk around levels, view textures and animated characters, all from your own game files.
 // ZIP/TEX/PRM/ANM layout and skinning math follows the MIT-licensed decoders in github.com/kaustubhxd/ReFreedomFighters.
 import SwiftUI
 import SceneKit
@@ -2322,7 +2322,7 @@ struct Hud: Equatable {
     var rounds = 0
     var spare = 0
     var aiming = false
-    var title = "Hands"
+    var title = ""  // the ammo count under the weapon picture
     var hit = false
     var left = 0
     var total = 0
@@ -2593,11 +2593,19 @@ final class Pilot: NSObject, SCNSceneRendererDelegate {
             var seeHero = false
             if thirdPerson, let hero = hero {
                 // Behind him and over the right shoulder, pulled in if a wall is in the way.
-                let wanted = head + right * (35 + 15 * zoom) - look * (260 - 140 * zoom)
+                // Aiming brings it right up behind his head, as framed in the PC game.
+                let up = simd_cross(right, look)
+                let side: SIMD3<Float> = right * (35 - 13 * zoom)
+                let lift: SIMD3<Float> = up * (10 * zoom)
+                let back: SIMD3<Float> = look * (260 - 211 * zoom)
+                let wanted = head + side + lift - back
                 let length = simd_distance(head, wanted)
-                let open = max(0, solid.reach(head, wanted) * length - 20)
+                let part = solid.reach(head, wanted)
+                var open = part * length - 20
+                if part >= 1 { open += 20 * zoom }  // nothing behind: go all the way
+                open = max(0, open)
                 place = head + (wanted - head) * (open / length)
-                seeHero = open > 70
+                seeHero = open > 70 - 45 * zoom
 
                 // With the gun up he faces where you look; otherwise where he's going.
                 if engaged {
@@ -2667,19 +2675,14 @@ final class Pilot: NSObject, SCNSceneRendererDelegate {
         if let gun = gun, let hero = hero {
             now = Hud(armed: true, held: hero.heldIndex, rounds: hero.loaded, spare: hero.spare, aiming: aiming,
                       title: "")
-            if gun.kind == .melee {
-                now.title = gun.name
-            } else if gun.kind == .thrown {
+            if gun.kind == .thrown {
                 now.title = String(hero.loaded)
-            } else if reloading > 0, !gun.oneByOne {
-                now.title = "..."
-            } else {
+            } else if gun.shoots {
                 now.title = "\(hero.loaded) / \(hero.spare)"
             }
         } else {
             // Flying, or empty hands.
             now.held = hero?.heldIndex ?? -1
-            now.title = hero?.gun?.name ?? "Hands"
         }
         now.hit = hitLeft > 0
         now.left = soldiers.filter { $0.alive }.count
@@ -2992,7 +2995,8 @@ final class FlyView: SCNView {
     private let jumpButton = UIButton(type: .system)
     private let sneakButton = UIButton(type: .system)
     private let gunButton = UIButton(type: .system)
-    private let gunIcon = UIImageView(frame: CGRect(x: 6, y: 2, width: 76, height: 42))
+    private let gunIcon = UIImageView(frame: CGRect(x: 10, y: 4, width: 80, height: 40))
+    private let gunAmmo = UILabel(frame: CGRect(x: 7, y: 39, width: 84, height: 16))
     private let wheel = WeaponWheel(frame: .zero)
     private var icons: [UIImage?] = []
     private var slots: [Int?] = []  // what sits in each of the eight places
@@ -3014,7 +3018,7 @@ final class FlyView: SCNView {
             addSubview(circle)
         }
         ring.layer.borderWidth = 2
-        for (button, title) in [(jumpButton, "Jump"), (sneakButton, "Sneak"), (gunButton, "Hands"),
+        for (button, title) in [(jumpButton, "Jump"), (sneakButton, "Sneak"), (gunButton, ""),
                                 (fireButton, "Fire"), (aimButton, "Aim"), (reloadButton, "Reload")] {
             button.setTitle(title, for: .normal)
             button.setTitleColor(.white, for: .normal)
@@ -3035,11 +3039,13 @@ final class FlyView: SCNView {
         hold.allowableMovement = 200
         gunButton.addGestureRecognizer(hold)
         gunButton.isHidden = pilot.hero?.guns.isEmpty != false
-        // A box like the game's: the weapon's picture with its ammo underneath.
-        gunButton.frame.size = CGSize(width: 88, height: 62)
-        gunButton.layer.cornerRadius = 8
-        gunButton.contentVerticalAlignment = .bottom
-        gunButton.titleLabel?.font = .boldSystemFont(ofSize: 13)
+        // The game's weapon box: picture, ammo in the bottom left corner, no name.
+        gunButton.frame.size = CGSize(width: 96, height: 58)
+        gunButton.layer.cornerRadius = 4
+        gunButton.layer.borderWidth = 1.5
+        gunAmmo.textColor = .white
+        gunAmmo.font = .boldSystemFont(ofSize: 13)
+        gunButton.addSubview(gunAmmo)
         gunIcon.contentMode = .scaleAspectFit
         gunIcon.tintColor = .white
         gunButton.addSubview(gunIcon)
@@ -3098,7 +3104,7 @@ final class FlyView: SCNView {
             guard let self = self else { return }
             self.latest = hud
             if hud.armed { self.seen[hud.held] = hud.rounds }
-            self.gunButton.setTitle(hud.title, for: .normal)
+            self.gunAmmo.text = hud.title
             self.gunIcon.image = self.icon(hud.held)
             self.aimButton.backgroundColor = hud.aiming ? UIColor.systemBlue : UIColor(white: 0, alpha: 0.35)
             self.armed = hud.armed
@@ -3207,7 +3213,8 @@ final class FlyView: SCNView {
         super.layoutSubviews()
         jumpButton.center = CGPoint(x: bounds.width - 100, y: bounds.height - 105)
         sneakButton.center = CGPoint(x: bounds.width - 190, y: bounds.height - 80)
-        gunButton.center = CGPoint(x: bounds.width - 100, y: bounds.height - 195)
+        // Top right corner, where the game has it.
+        gunButton.center = CGPoint(x: bounds.width - safeAreaInsets.right - 56, y: safeAreaInsets.top + 42)
         fireButton.center = CGPoint(x: bounds.width - 195, y: bounds.height - 170)
         aimButton.center = CGPoint(x: bounds.width - 285, y: bounds.height - 125)
         reloadButton.center = CGPoint(x: bounds.width - 190, y: bounds.height - 265)
@@ -3342,7 +3349,6 @@ struct WorldView: View {
             }
             HStack {
                 Button("Back", action: close)
-                Spacer()
                 if let world = world {
                     if world.hero != nil {
                         Button(thirdPerson ? "1st person" : "3rd person") { thirdPerson.toggle() }
@@ -3354,6 +3360,7 @@ struct WorldView: View {
                         }
                     }
                 }
+                Spacer()
             }
             .buttonStyle(.borderedProminent)
             .padding(.horizontal)
