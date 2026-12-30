@@ -1,8 +1,9 @@
-// Freedom v0.20: walk around levels, view textures and animated characters, all from your own game files.
+// Freedom v0.22: walk around levels, view textures and animated characters, all from your own game files.
 // ZIP/TEX/PRM/ANM layout and skinning math follows the MIT-licensed decoders in github.com/kaustubhxd/ReFreedomFighters.
 import SwiftUI
 import SceneKit
 import Metal
+import AVFoundation
 import GameController
 import simd
 
@@ -1875,6 +1876,140 @@ func closestPoint(_ p: SIMD3<Float>, _ a: SIMD3<Float>, _ b: SIMD3<Float>, _ c: 
     return a + ab * (vb * scale) + ac * (vc * scale)
 }
 
+// The level's sound bank: names are listed in the .SND inside the ZIP, the .WHD beside
+// the ZIP says where each sample is, and the .WAV beside it holds them (IMA ADPCM).
+final class Sounds {
+    private let engine = AVAudioEngine()
+    private var players: [AVAudioPlayerNode] = []
+    private var next = 0
+    private var buffers: [String: AVAudioPCMBuffer] = [:]
+    private var last: [String: CFTimeInterval] = [:]
+    private let lock = NSLock()
+
+    private static let wanted = [
+        "GunAK2K_Shot", "GunAK2K_Reload", "GunBeretta_Shot_New1", "GunBeretta_Reload", "GunSPAS12_Shot",
+        "GunPersuader_Chamber", "GunMagnum44_Shot", "GunMagnum_Reload", "Gun_Empty2", "Swing1", "Swing2",
+        "Swing3", "Punch_Body_Weapon1", "Molotov_Throw1", "Molatov_Explode1", "Molatov_Explode2",
+        "Molatov_Explode3", "Flame", "Road_Left_1", "Road_Left_2", "Road_Left_3", "Road_Right_1",
+        "Road_Right_2", "Road_Right_3", "Flesh_1-DR1_85-4", "Flesh_3-DR1_85-11", "Male_Argh_Slim_1",
+        "Male_Grunt_2a-large", "Male_Agony_4-large", "BodyFall_1", "BodyFall_3", "Selector_On", "Select_Item"]
+
+    init?(level: URL) {
+        let folder = level.deletingLastPathComponent()
+        let base = level.deletingPathExtension().lastPathComponent.lowercased()
+        let files = (try? FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil)) ?? []
+        func beside(_ kind: String) -> [UInt8]? {
+            guard let url = files.first(where: { $0.lastPathComponent.lowercased() == base + kind }),
+                  let data = try? Data(contentsOf: url) else { return nil }
+            return [UInt8](data)
+        }
+        guard let whd = beside(".whd"), let wav = beside(".wav"),
+              let snd = try? unzip(level, suffix: ".snd"),
+              let format = AVAudioFormat(standardFormatWithSampleRate: 22050, channels: 1) else { return nil }
+        let index = Data(snd)
+        for name in Sounds.wanted {
+            buffers[name] = try? Sounds.load(name, index, snd, whd, wav, format)
+        }
+        if buffers.isEmpty { return nil }
+        try? AVAudioSession.sharedInstance().setCategory(.playback, options: .mixWithOthers)
+        try? AVAudioSession.sharedInstance().setActive(true)
+        for _ in 0..<14 {
+            let player = AVAudioPlayerNode()
+            engine.attach(player)
+            engine.connect(player, to: engine.mainMixerNode, format: format)
+            players.append(player)
+        }
+    }
+
+    private static func load(_ name: String, _ index: Data, _ snd: [UInt8], _ whd: [UInt8], _ wav: [UInt8],
+                             _ format: AVAudioFormat) throws -> AVAudioPCMBuffer? {
+        var key: [UInt8] = [0]
+        key += Array((name + ".wav").utf8)
+        key.append(0)
+        guard let found = index.range(of: Data(key)) else { return nil }
+        // After the file name: two numbers, then the sample's place in the .WHD (plus one).
+        let record = try snd.u32(found.upperBound + 8) - 1
+        let kind = try whd.u32(record + 8)
+        let rate = try whd.u32(record + 12)
+        let length = try whd.u32(record + 24)
+        let channels = try whd.u32(record + 28)
+        let start = try whd.u32(record + 32)
+        var count = try whd.u32(record + 36)
+        let block = try whd.u32(record + 40)
+        guard rate == 22050, channels == 1, kind == 1 || kind == 17 else { return nil }
+        let data = try wav.bytes(start, length)
+        let samples: [Int16]
+        if kind == 17 {
+            samples = decodeADPCM(data, block: block)
+        } else {
+            samples = stride(from: 0, to: data.count - 1, by: 2).map {
+                Int16(bitPattern: UInt16(data[$0]) | UInt16(data[$0 + 1]) << 8)
+            }
+        }
+        count = min(count, samples.count)
+        guard count > 0, let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(count)),
+              let out = buffer.floatChannelData?[0] else { return nil }
+        for i in 0..<count { out[i] = Float(samples[i]) / 32768 }
+        buffer.frameLength = AVAudioFrameCount(count)
+        return buffer
+    }
+
+    private static func decodeADPCM(_ data: [UInt8], block: Int) -> [Int16] {
+        let steps: [Int] = [
+            7, 8, 9, 10, 11, 12, 13, 14, 16, 17, 19, 21, 23, 25, 28, 31, 34, 37, 41, 45, 50, 55, 60, 66, 73, 80,
+            88, 97, 107, 118, 130, 143, 157, 173, 190, 209, 230, 253, 279, 307, 337, 371, 408, 449, 494, 544,
+            598, 658, 724, 796, 876, 963, 1060, 1166, 1282, 1411, 1552, 1707, 1878, 2066, 2272, 2499, 2749,
+            3024, 3327, 3660, 4026, 4428, 4871, 5358, 5894, 6484, 7132, 7845, 8630, 9493, 10442, 11487, 12635,
+            13899, 15289, 16818, 18500, 20350, 22385, 24623, 27086, 29794, 32767]
+        let moves: [Int] = [-1, -1, -1, -1, 2, 4, 6, 8]
+        var out: [Int16] = []
+        guard block > 4 else { return out }
+        out.reserveCapacity(data.count * 2)
+        var first = 0
+        while first + 4 <= data.count {
+            var value = Int(Int16(bitPattern: UInt16(data[first]) | UInt16(data[first + 1]) << 8))
+            var index = min(88, Int(data[first + 2]))
+            out.append(Int16(value))
+            for i in (first + 4)..<min(first + block, data.count) {
+                for shift in [0, 4] {
+                    let code = Int(data[i] >> shift) & 15
+                    let step = steps[index]
+                    var change = step >> 3
+                    if code & 4 != 0 { change += step }
+                    if code & 2 != 0 { change += step >> 1 }
+                    if code & 1 != 0 { change += step >> 2 }
+                    if code & 8 != 0 { change = -change }
+                    value = max(-32768, min(32767, value + change))
+                    index = max(0, min(88, index + moves[code & 7]))
+                    out.append(Int16(value))
+                }
+            }
+            first += block
+        }
+        return out
+    }
+
+    func play(_ name: String, _ volume: Float = 1) {
+        lock.lock()
+        defer { lock.unlock() }
+        guard volume > 0.02, let buffer = buffers[name] else { return }
+        // Eight pellets hitting at once should sound like one hit.
+        let now = CACurrentMediaTime()
+        if now - (last[name] ?? 0) < 0.05 { return }
+        last[name] = now
+        // A phone call or leaving the app stops the engine, so start it again when needed.
+        if !engine.isRunning {
+            players.forEach { $0.stop() }
+            do { try engine.start() } catch { return }
+        }
+        let player = players[next]
+        next = (next + 1) % players.count
+        player.volume = volume
+        player.scheduleBuffer(buffer, at: nil, options: .interrupts, completionHandler: nil)
+        player.play()
+    }
+}
+
 final class LevelWorld {
     let solid = Solid()
     let scene = SCNScene()
@@ -1883,6 +2018,7 @@ final class LevelWorld {
     var triangles = 0
     var hero: Hero?
     var soldiers: [Soldier] = []
+    var sounds: Sounds?
 }
 
 struct Placed {
@@ -2276,6 +2412,7 @@ func buildWorld(_ url: URL, brightness: Float) throws -> LevelWorld {
         }
     }
 
+    world.sounds = Sounds(level: url)
     let camera = SCNCamera()
     camera.automaticallyAdjustsZRange = false
     camera.zNear = 15
@@ -2324,8 +2461,6 @@ struct Hud: Equatable {
     var aiming = false
     var title = ""  // the ammo count under the weapon picture
     var hit = false
-    var left = 0
-    var total = 0
 }
 
 final class Pilot: NSObject, SCNSceneRendererDelegate {
@@ -2354,6 +2489,14 @@ final class Pilot: NSObject, SCNSceneRendererDelegate {
     var reloadPressed = false
     var lookScale: Float = 1  // slower turning while aiming
     var marks: SCNNode?
+    var sounds: Sounds?
+    private var walked: Float = 0  // ground covered since the last footstep
+    private var leftFoot = false
+    private var crackle: Float = 0  // time until the fire sound repeats
+    private static let shotSounds = ["Pistol": "GunBeretta_Shot_New1", "AK": "GunAK2K_Shot",
+                                     "Shotgun": "GunSPAS12_Shot", "Revolver": "GunMagnum44_Shot"]
+    private static let reloadSounds = ["Pistol": "GunBeretta_Reload", "AK": "GunAK2K_Reload",
+                                       "Shotgun": "GunPersuader_Chamber", "Revolver": "GunMagnum_Reload"]
     private var action: Float = 0  // seconds left of a swing or throw
     private var actionLength: Float = 1
     private var struck = false  // the swing has landed, or the bottle has left
@@ -2446,6 +2589,7 @@ final class Pilot: NSObject, SCNSceneRendererDelegate {
             armsUp = 0
             action = 0
             hero?.nextGun()
+            sounds?.play("Select_Item", 0.6)
             if hero?.gun == nil { aimToggled = false }
         }
         if let pick = picked {
@@ -2456,6 +2600,7 @@ final class Pilot: NSObject, SCNSceneRendererDelegate {
                 armsUp = 0
                 action = 0
                 hero.select(pick)
+                sounds?.play("Select_Item", 0.6)
                 if hero.gun == nil { aimToggled = false }
             }
         }
@@ -2502,6 +2647,7 @@ final class Pilot: NSObject, SCNSceneRendererDelegate {
                     struck = false
                     cooldown = gun.delay
                     armsUp = gun.delay
+                    sounds?.play(gun.kind == .melee ? "Swing\(Int.random(in: 1...3))" : "Molotov_Throw1", 0.8)
                 }
                 // The next bottle only shows once the throw is over.
                 if gun.kind == .thrown { hero.showHeld(hero.loaded > 0 && !(struck && action > 0)) }
@@ -2518,13 +2664,18 @@ final class Pilot: NSObject, SCNSceneRendererDelegate {
                 startReload()
             } else if pulled, cooldown == 0 {
                 if hero.loaded == 0 {
-                    if hero.spare > 0 { startReload() }
+                    if hero.spare > 0 {
+                        startReload()
+                    } else if fireTapped {
+                        sounds?.play("Gun_Empty2")
+                    }
                 } else {
                     hero.loaded -= 1
                     cooldown = gun.delay
                     armsUp = 0.8
                     flashLeft = 0.05
                     shot = true
+                    sounds?.play(Pilot.shotSounds[gun.name] ?? "", 0.8)
                 }
             }
         }
@@ -2583,7 +2734,9 @@ final class Pilot: NSObject, SCNSceneRendererDelegate {
             if speed > 0 {
                 direction = simd_normalize(right * Float(stick.x) - forward * Float(stick.y))
             }
+            let before = feet
             walk(solid, direction * speed, step)
+            footsteps(hypot(feet.x - before.x, feet.z - before.z), speed)
             if grounded { jumping = false }
             height += ((sneaking ? 115 : eye) - height) * min(1, step * 10)
 
@@ -2685,8 +2838,6 @@ final class Pilot: NSObject, SCNSceneRendererDelegate {
             now.held = hero?.heldIndex ?? -1
         }
         now.hit = hitLeft > 0
-        now.left = soldiers.filter { $0.alive }.count
-        now.total = soldiers.count
         if now != hud {
             hud = now
             let tell = hudChanged
@@ -2706,7 +2857,7 @@ final class Pilot: NSObject, SCNSceneRendererDelegate {
             }
         }
         if let target = target {
-            target.soldier.hit(damage, bone: target.bone, from: feet)
+            hurt(target.soldier, damage, target.bone, feet)
             hitLeft = 0.15
         } else if let hit = wall {
             leaveMark(hit.point, simd_dot(hit.normal, direction) > 0 ? -hit.normal : hit.normal)
@@ -2730,7 +2881,8 @@ final class Pilot: NSObject, SCNSceneRendererDelegate {
             }
         }
         if let target = target {
-            target.hit(damage, bone: "SPINE", from: feet)
+            hurt(target, damage, "SPINE", feet)
+            sounds?.play("Punch_Body_Weapon1")
             hitLeft = 0.15
         }
     }
@@ -2768,6 +2920,7 @@ final class Pilot: NSObject, SCNSceneRendererDelegate {
                 let hit = from + (to - from) * max(0, min(1, part) - 0.05)
                 let ground = solid.floorHeight(hit.x, hit.z, below: hit.y + 20) ?? hit.y
                 startFire(SIMD3<Float>(hit.x, ground, hit.z))
+                sounds?.play("Molatov_Explode\(Int.random(in: 1...3))", loudness(hit))
                 bottle.node.removeFromParentNode()
                 bottles.remove(at: i)
             } else {
@@ -2775,6 +2928,11 @@ final class Pilot: NSObject, SCNSceneRendererDelegate {
                 bottle.node.simdEulerAngles += SIMD3<Float>(step * 9, 0, 0)
                 bottles[i] = bottle
             }
+        }
+        crackle -= step
+        if crackle <= 0, let near = fires.map({ loudness($0.place) }).max() {
+            sounds?.play("Flame", near * 0.7)
+            crackle = 1.8
         }
         for i in fires.indices.reversed() {
             fires[i].left -= step
@@ -2790,7 +2948,7 @@ final class Pilot: NSObject, SCNSceneRendererDelegate {
                     let low = fires[i].place + SIMD3<Float>(0, 60, 0)
                     let body = soldier.node.simdPosition + SIMD3<Float>(0, 90, 0)
                     if hypot(to.x, to.z) < 170, abs(to.y) < 150, solid.reach(low, body) >= 1 {
-                        soldier.hit(fires[i].damage, bone: "SPINE", from: fires[i].place)
+                        hurt(soldier, fires[i].damage, "SPINE", fires[i].place)
                     }
                 }
             }
@@ -2817,9 +2975,42 @@ final class Pilot: NSObject, SCNSceneRendererDelegate {
         fires.append((fire, place, 6, 0, 15))
     }
 
+    // Quieter the further off it is.
+    private func loudness(_ place: SIMD3<Float>) -> Float {
+        max(0, 1 - simd_distance(place, feet) / 4000)
+    }
+
+    private func hurt(_ soldier: Soldier, _ damage: Int, _ bone: String, _ from: SIMD3<Float>) {
+        let wasAlive = soldier.alive
+        soldier.hit(damage, bone: bone, from: from)
+        guard wasAlive else { return }
+        let volume = loudness(soldier.node.simdPosition)
+        sounds?.play(Bool.random() ? "Flesh_1-DR1_85-4" : "Flesh_3-DR1_85-11", volume)
+        if soldier.alive {
+            sounds?.play(Bool.random() ? "Male_Argh_Slim_1" : "Male_Grunt_2a-large", volume * 0.8)
+        } else {
+            sounds?.play("Male_Agony_4-large", volume)
+            let bank = sounds
+            DispatchQueue.global().asyncAfter(deadline: .now() + 0.6) {
+                bank?.play(Bool.random() ? "BodyFall_1" : "BodyFall_3", volume)
+            }
+        }
+    }
+
+    private func footsteps(_ moved: Float, _ speed: Float) {
+        guard grounded, moved > 0.1 else { return }
+        walked += moved
+        if walked < (speed > 160 ? 130 : 75) { return }
+        walked = 0
+        leftFoot.toggle()
+        let volume: Float = sneaking ? 0.15 : (speed > 160 ? 0.5 : 0.3)
+        sounds?.play("Road_\(leftFoot ? "Left" : "Right")_\(Int.random(in: 1...3))", volume)
+    }
+
     private func startReload() {
         reloadLength = hero?.gun?.oneByOne == true ? 0.32 : max(0.1, hero?.reloadTime ?? 1.5)
         reloading = reloadLength
+        sounds?.play(Pilot.reloadSounds[hero?.gun?.name ?? ""] ?? "", 0.8)
     }
 
     private func leaveMark(_ point: SIMD3<Float>, _ normal: SIMD3<Float>) {
@@ -2962,6 +3153,11 @@ final class WeaponWheel: UIView {
             addSubview(picture)
             pictures.append(picture)
         }
+        // A dark middle, so the crosshair behind doesn't cross the number.
+        let hub = CAShapeLayer()
+        hub.path = UIBezierPath(ovalIn: CGRect(x: middle.x - 44, y: middle.y - 44, width: 88, height: 88)).cgPath
+        hub.fillColor = UIColor(white: 0.08, alpha: 1).cgColor
+        layer.addSublayer(hub)
         count.center = middle
         count.textAlignment = .center
         count.textColor = .white
@@ -3008,7 +3204,6 @@ final class FlyView: SCNView {
     private let reloadButton = UIButton(type: .system)
     private let crosshair = UILabel(frame: CGRect(x: 0, y: 0, width: 30, height: 30))
     private var armed = false
-    private let counter = UILabel(frame: CGRect(x: 0, y: 0, width: 200, height: 20))
 
     func addControls() {
         for (circle, fill) in [(ring, 0.12), (knob, 0.45)] {
@@ -3094,12 +3289,17 @@ final class FlyView: SCNView {
         crosshair.font = .systemFont(ofSize: 26, weight: .light)
         crosshair.isUserInteractionEnabled = false
         addSubview(crosshair)
-        counter.textColor = .white
-        counter.textAlignment = .center
-        counter.font = .boldSystemFont(ofSize: 13)
-        counter.isUserInteractionEnabled = false
-        addSubview(counter)
         addSubview(wheel)
+        if pilot.sounds == nil {
+            let note = UILabel()
+            note.text = "No sound: put the level's .WHD and .WAV next to its ZIP"
+            note.textColor = .white
+            note.font = .boldSystemFont(ofSize: 12)
+            note.sizeToFit()
+            note.center = CGPoint(x: UIScreen.main.bounds.width / 2, y: 62)
+            addSubview(note)
+            UIView.animate(withDuration: 1, delay: 6, options: [], animations: { note.alpha = 0 })
+        }
         pilot.hudChanged = { [weak self] hud in
             guard let self = self else { return }
             self.latest = hud
@@ -3109,7 +3309,6 @@ final class FlyView: SCNView {
             self.aimButton.backgroundColor = hud.aiming ? UIColor.systemBlue : UIColor(white: 0, alpha: 0.35)
             self.armed = hud.armed
             self.crosshair.textColor = hud.hit ? .red : .white
-            self.counter.text = hud.total > 0 ? "Soldiers left: \(hud.left)/\(hud.total)" : ""
             self.refreshGunButtons()
         }
         refreshGunButtons()
@@ -3148,6 +3347,7 @@ final class FlyView: SCNView {
     private func openWheel() {
         guard !gunButton.isHidden else { return }
         wheel.isHidden = false
+        pilot.sounds?.play("Selector_On", 0.6)
         light(slots.firstIndex { $0 == latest.held })
     }
 
@@ -3219,7 +3419,6 @@ final class FlyView: SCNView {
         aimButton.center = CGPoint(x: bounds.width - 285, y: bounds.height - 125)
         reloadButton.center = CGPoint(x: bounds.width - 190, y: bounds.height - 265)
         crosshair.center = CGPoint(x: bounds.midX, y: bounds.midY)
-        counter.center = CGPoint(x: bounds.midX, y: 62)
         wheel.center = CGPoint(x: bounds.midX, y: bounds.midY)
         if moveTouch == nil { restStick() }
     }
@@ -3304,6 +3503,7 @@ struct FlySceneView: UIViewRepresentable {
         view.isMultipleTouchEnabled = true
         view.pilot.solid = world.solid
         view.pilot.hero = world.hero
+        view.pilot.sounds = world.sounds
         view.addControls()
         let marks = SCNNode()
         world.scene.rootNode.addChildNode(marks)
