@@ -1,4 +1,4 @@
-// Freedom v0.22: walk around levels, view textures and animated characters, all from your own game files.
+// Freedom v0.23: walk around levels, view textures and animated characters, all from your own game files.
 // ZIP/TEX/PRM/ANM layout and skinning math follows the MIT-licensed decoders in github.com/kaustubhxd/ReFreedomFighters.
 import SwiftUI
 import SceneKit
@@ -854,7 +854,7 @@ final class CharacterModel: Identifiable {
     private(set) var hand: (rotation: simd_float3x3, position: SIMD3<Float>)?
 
     func pose(_ clip: Clip, time: Float, upper: Clip? = nil, upperTime: Float = 0,
-              blendTime: Float = 0, blend: Float = 0) {
+              blendTime: Float = 0, blend: Float = 0, upperOnly: Set<Int>? = nil) {
         guard let animation = animation else { return }
         var turns = bones.map { $0.q }
         var moves = bones.map { $0.t }
@@ -865,8 +865,10 @@ final class CharacterModel: Identifiable {
             layers.append((upper, upperTime, 1))
             if blend > 0.001 { layers.append((upper, blendTime, blend)) }
         }
-        for layer in layers {
+        for (number, layer) in layers.enumerated() {
             for track in layer.clip.tracks {
+                // Some "upper body" clips also move the legs; "upperOnly" leaves those out.
+                if number > 0, let allowed = upperOnly, !allowed.contains(track.row) { continue }
                 guard let value = try? animation.sample(track, fit: layer.clip.fit, time: layer.time,
                                                         rest: bones[track.row]) else { continue }
                 if layer.weight >= 1 {
@@ -1052,6 +1054,8 @@ final class Hero {
     private var upperTime: Float = 0
     private(set) var guns: [Gun] = []
     var icons: [String: UIImage] = [:]  // the game's own weapon pictures, by gun name
+    var sights: [String: UIImage] = [:]  // and its crosshairs
+    var fireImage: UIImage?
     private var held = -1  // -1 is empty hands
     private var rounds: [Int] = []
     private var spares: [Int] = []
@@ -1168,7 +1172,10 @@ final class Hero {
         let gun = guns[held]
         if let progress = action, let upper = self.clip(gun.kind == .melee ? "UB_Punch_Baseballbat" : "UB_Throw") {
             // A wrench swing or a bottle throw, played once.
-            model.pose(clip, time: time, upper: upper, upperTime: progress * Float(upper.length - 1))
+            // Standing still he throws his whole body into it; on the move only the top half swings.
+            let still = motion == .stand || motion == .sneak
+            let top = still ? nil : self.clip("UB_Aim_Rifle").map { aim in Set(aim.tracks.map { $0.row }) }
+            model.pose(clip, time: time, upper: upper, upperTime: progress * Float(upper.length - 1), upperOnly: top)
         } else if !gun.shoots {
             model.pose(clip, time: time)
         } else if let progress = reload, let upper = reloadClip(gun) {
@@ -1892,7 +1899,7 @@ final class Sounds {
         "Swing3", "Punch_Body_Weapon1", "Molotov_Throw1", "Molatov_Explode1", "Molatov_Explode2",
         "Molatov_Explode3", "Flame", "Road_Left_1", "Road_Left_2", "Road_Left_3", "Road_Right_1",
         "Road_Right_2", "Road_Right_3", "Flesh_1-DR1_85-4", "Flesh_3-DR1_85-11", "Male_Argh_Slim_1",
-        "Male_Grunt_2a-large", "Male_Agony_4-large", "BodyFall_1", "BodyFall_3", "Selector_On", "Select_Item"]
+        "Male_Grunt_2a-large", "Male_Agony_4-large", "BodyFall_1", "BodyFall_3", "Selector_On", "Select_Item", "Scroll_Item"]
 
     init?(level: URL) {
         let folder = level.deletingLastPathComponent()
@@ -1909,6 +1916,11 @@ final class Sounds {
         let index = Data(snd)
         for name in Sounds.wanted {
             buffers[name] = try? Sounds.load(name, index, snd, whd, wav, format)
+        }
+        // The wheel's ticks are very short and get lost on a phone speaker.
+        for name in ["Selector_On", "Scroll_Item"] {
+            guard let buffer = buffers[name], let out = buffer.floatChannelData?[0] else { continue }
+            for i in 0..<Int(buffer.frameLength) { out[i] = max(-1, min(1, out[i] * 1.8)) }
         }
         if buffers.isEmpty { return nil }
         try? AVAudioSession.sharedInstance().setCategory(.playback, options: .mixWithOthers)
@@ -2355,6 +2367,34 @@ func weaponPictures(_ tex: [UInt8], _ textures: [Int: Texture]) -> [String: UIIm
     return pictures
 }
 
+// The game's crosshairs. It adds them to the screen, so their brightness becomes our opacity.
+func crosshairPictures(_ tex: [UInt8], _ textures: [Int: Texture]) -> [String: UIImage] {
+    let names = ["Pistol": "Crosshair_Add_Gun_01a", "Revolver": "Crosshair_Add_Gun_01a",
+                 "AK": "Crosshair_Add_Rifle_01a", "Shotgun": "Crosshair_Add_shotGun_01a",
+                 "Molotov": "Crosshair_Add_Grenade_01a"]
+    var pictures: [String: UIImage] = [:]
+    for (gun, name) in names {
+        guard let texture = textures.values.first(where: { $0.name == name }),
+              let image = try? decodeTexture(tex, texture, keepAlpha: true) else { continue }
+        let width = image.width, height = image.height
+        var pixels = [UInt8](repeating: 0, count: width * height * 4)
+        let white: CGImage? = pixels.withUnsafeMutableBytes { buffer -> CGImage? in
+            guard let context = CGContext(data: buffer.baseAddress, width: width, height: height,
+                                          bitsPerComponent: 8, bytesPerRow: width * 4,
+                                          space: CGColorSpaceCreateDeviceRGB(),
+                                          bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return nil }
+            context.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
+            for i in stride(from: 0, to: buffer.count, by: 4) {
+                let light = UInt8(min(255, Int(max(buffer[i], buffer[i + 1], buffer[i + 2])) * 2))
+                for c in 0..<4 { buffer[i + c] = light }
+            }
+            return context.makeImage()
+        }
+        if let white = white { pictures[gun] = UIImage(cgImage: white).withRenderingMode(.alwaysTemplate) }
+    }
+    return pictures
+}
+
 func buildWorld(_ url: URL, brightness: Float) throws -> LevelWorld {
     let gms = try unzip(url, suffix: ".gms")
     let names = try unzip(url, suffix: ".buf")
@@ -2422,6 +2462,11 @@ func buildWorld(_ url: URL, brightness: Float) throws -> LevelWorld {
     if let anm = try? unzip(url, suffix: ".anm"),
        let hero = try? buildHero(prm, anm, tex, textures, objects) {
         hero.icons = weaponPictures(tex, textures)
+        hero.sights = crosshairPictures(tex, textures)
+        if let texture = textures.values.first(where: { $0.name == "FF_Particle_Fire_01a" }),
+           let image = try? decodeTexture(tex, texture, keepAlpha: true) {
+            hero.fireImage = UIImage(cgImage: image)
+        }
         world.hero = hero
         hero.node.isHidden = true
         world.scene.rootNode.addChildNode(hero.node)
@@ -2898,6 +2943,12 @@ final class Pilot: NSObject, SCNSceneRendererDelegate {
         let ahead: SIMD3<Float> = forward * 40 + right * 20
         let clear = (solid?.reach(head, head + ahead) ?? 1) >= 1
         node.simdPosition = clear ? head + ahead : head
+        useGameFire()
+        let rag = SCNNode(geometry: flameShape)
+        rag.simdScale = SIMD3<Float>(0.35, 0.5, 0.35)
+        rag.simdPosition = SIMD3<Float>(0, 12, 0)
+        rag.constraints = [SCNBillboardConstraint()]
+        node.addChildNode(rag)
         world.addChildNode(node)
         bottles.append((node, look * 1100 + SIMD3<Float>(0, 250, 0), 0))
     }
@@ -2937,9 +2988,15 @@ final class Pilot: NSObject, SCNSceneRendererDelegate {
         for i in fires.indices.reversed() {
             fires[i].left -= step
             fires[i].tick -= step
-            for flame in fires[i].node.childNodes {
-                let size = Float.random(in: 0.7...1.3) * min(1, max(0, fires[i].left))
-                flame.simdScale = SIMD3<Float>(size, size * 1.5, size)
+            let age = 6 - fires[i].left
+            let strength = min(1, max(0, fires[i].left))
+            for (number, flame) in fires[i].node.childNodes.enumerated() {
+                // Each flame rises, shrinks and fades, then starts again at the bottom.
+                let rise = (age * 1.4 + Float(number) * 0.37).truncatingRemainder(dividingBy: 1)
+                let size = (1.2 - rise * 0.7) * Float.random(in: 0.85...1.15) * strength
+                flame.simdPosition.y = 20 + rise * 110
+                flame.simdScale = SIMD3<Float>(size, size * 1.4, size)
+                flame.opacity = CGFloat(1 - rise * rise)
             }
             if fires[i].tick <= 0 {
                 fires[i].tick = 0.5
@@ -2959,8 +3016,23 @@ final class Pilot: NSObject, SCNSceneRendererDelegate {
         }
     }
 
+    // Dresses our flames in the game's own fire picture, coloured orange.
+    private func useGameFire() {
+        guard let picture = hero?.fireImage, let material = flameShape.firstMaterial else { return }
+        material.diffuse.contents = picture
+        material.multiply.contents = UIColor(red: 1, green: 0.5, blue: 0.15, alpha: 1)
+    }
+
     private func startFire(_ place: SIMD3<Float>) {
         guard let world = marks?.parent else { return }
+        useGameFire()
+        // The burst when the bottle breaks.
+        let burst = SCNNode(geometry: flameShape)
+        burst.simdPosition = place + SIMD3<Float>(0, 60, 0)
+        burst.constraints = [SCNBillboardConstraint()]
+        world.addChildNode(burst)
+        burst.runAction(.sequence([.group([.scale(to: 5, duration: 0.35), .fadeOut(duration: 0.35)]),
+                                   .removeFromParentNode()]))
         let fire = SCNNode()
         fire.simdPosition = place
         for i in 0..<22 {
@@ -3202,7 +3274,7 @@ final class FlyView: SCNView {
     private let fireButton = UIButton(type: .system)
     private let aimButton = UIButton(type: .system)
     private let reloadButton = UIButton(type: .system)
-    private let crosshair = UILabel(frame: CGRect(x: 0, y: 0, width: 30, height: 30))
+    private let crosshair = UIImageView(frame: CGRect(x: 0, y: 0, width: 30, height: 30))
     private var armed = false
 
     func addControls() {
@@ -3283,10 +3355,8 @@ final class FlyView: SCNView {
         fireButton.addTarget(self, action: #selector(fireDragged(_:event:)), for: [.touchDragInside, .touchDragOutside])
         aimButton.addTarget(self, action: #selector(aimDown), for: .touchDown)
         reloadButton.addTarget(self, action: #selector(reloadDown), for: .touchDown)
-        crosshair.text = "+"
-        crosshair.textColor = .white
-        crosshair.textAlignment = .center
-        crosshair.font = .systemFont(ofSize: 26, weight: .light)
+        crosshair.tintColor = .white
+        crosshair.contentMode = .scaleAspectFit
         crosshair.isUserInteractionEnabled = false
         addSubview(crosshair)
         addSubview(wheel)
@@ -3308,7 +3378,10 @@ final class FlyView: SCNView {
             self.gunIcon.image = self.icon(hud.held)
             self.aimButton.backgroundColor = hud.aiming ? UIColor.systemBlue : UIColor(white: 0, alpha: 0.35)
             self.armed = hud.armed
-            self.crosshair.textColor = hud.hit ? .red : .white
+            let guns = self.pilot.hero?.guns ?? []
+            let name = hud.held >= 0 && hud.held < guns.count ? guns[hud.held].name : ""
+            self.crosshair.image = self.pilot.hero?.sights[name]  // the wrench has none
+            self.crosshair.tintColor = hud.hit ? .red : .white
             self.refreshGunButtons()
         }
         refreshGunButtons()
@@ -3347,14 +3420,16 @@ final class FlyView: SCNView {
     private func openWheel() {
         guard !gunButton.isHidden else { return }
         wheel.isHidden = false
-        pilot.sounds?.play("Selector_On", 0.6)
+        pilot.sounds?.play("Selector_On")
         light(slots.firstIndex { $0 == latest.held })
     }
 
     // x to the right, y downwards. Slot 0 is straight up, then clockwise.
     private func aimWheel(_ x: CGFloat, _ y: CGFloat) {
         let turn = atan2(x, -y) / (2 * CGFloat.pi)
-        light((Int((turn * 8).rounded()) + 8) % 8)
+        let place = (Int((turn * 8).rounded()) + 8) % 8
+        if place != wheel.lit { pilot.sounds?.play("Scroll_Item") }
+        light(place)
     }
 
     private func light(_ place: Int?) {
