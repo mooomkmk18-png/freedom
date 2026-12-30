@@ -1,4 +1,4 @@
-// Freedom v0.18: walk around levels, view textures and animated characters, all from your own game files.
+// Freedom v0.19: walk around levels, view textures and animated characters, all from your own game files.
 // ZIP/TEX/PRM/ANM layout and skinning math follows the MIT-licensed decoders in github.com/kaustubhxd/ReFreedomFighters.
 import SwiftUI
 import SceneKit
@@ -1050,6 +1050,7 @@ final class Hero {
     private var upperPlaying = ""
     private var upperTime: Float = 0
     private(set) var guns: [Gun] = []
+    var icons: [String: UIImage] = [:]  // the game's own weapon pictures, by gun name
     private var held = -1  // -1 is empty hands
     private var rounds: [Int] = []
     private var spares: [Int] = []
@@ -2203,6 +2204,21 @@ func levelNode(_ batch: LevelBatch, _ material: SCNMaterial) -> SCNNode {
     return SCNNode(geometry: shape)
 }
 
+// The weapon pictures from the game's own screen, found among the level's textures.
+func weaponPictures(_ tex: [UInt8], _ textures: [Int: Texture]) -> [String: UIImage] {
+    let names = ["Pistol": "BERETTA_on", "AK": "AK_on", "Shotgun": "SPAS12_on", "Revolver": "Magnum44_on",
+                 "Wrench": "WRENCH_on", "Molotov": "MOLOTOW_on", "Hands": "NONE_on"]
+    var pictures: [String: UIImage] = [:]
+    for (gun, name) in names {
+        guard let texture = textures.values.first(where: { $0.name == name }),
+              let image = try? decodeTexture(tex, texture, keepAlpha: true) else { continue }
+        // The drawing sits left of centre; cut the same window out of each so sizes stay true.
+        let window = CGRect(x: 4, y: 3, width: 92, height: 56)
+        pictures[gun] = UIImage(cgImage: image.cropping(to: window) ?? image)
+    }
+    return pictures
+}
+
 func buildWorld(_ url: URL, brightness: Float) throws -> LevelWorld {
     let gms = try unzip(url, suffix: ".gms")
     let names = try unzip(url, suffix: ".buf")
@@ -2268,6 +2284,7 @@ func buildWorld(_ url: URL, brightness: Float) throws -> LevelWorld {
     // Chris is optional: a level without him still loads.
     if let anm = try? unzip(url, suffix: ".anm"),
        let hero = try? buildHero(prm, anm, tex, textures, objects) {
+        hero.icons = weaponPictures(tex, textures)
         world.hero = hero
         hero.node.isHidden = true
         world.scene.rootNode.addChildNode(hero.node)
@@ -2935,7 +2952,7 @@ final class WeaponWheel: UIView {
         }
         for place in 0..<8 {
             let angle = CGFloat(place) * CGFloat.pi / 4 - CGFloat.pi / 2
-            let picture = UIImageView(frame: CGRect(x: 0, y: 0, width: 66, height: 32))
+            let picture = UIImageView(frame: CGRect(x: 0, y: 0, width: 72, height: 44))
             picture.center = CGPoint(x: middle.x + cos(angle) * 100, y: middle.y + sin(angle) * 100)
             picture.contentMode = .scaleAspectFit
             picture.tintColor = .white
@@ -2975,7 +2992,7 @@ final class FlyView: SCNView {
     private let jumpButton = UIButton(type: .system)
     private let sneakButton = UIButton(type: .system)
     private let gunButton = UIButton(type: .system)
-    private let gunIcon = UIImageView(frame: CGRect(x: 6, y: 4, width: 76, height: 38))
+    private let gunIcon = UIImageView(frame: CGRect(x: 6, y: 2, width: 76, height: 42))
     private let wheel = WeaponWheel(frame: .zero)
     private var icons: [UIImage?] = []
     private var slots: [Int?] = []  // what sits in each of the eight places
@@ -3028,7 +3045,8 @@ final class FlyView: SCNView {
         gunButton.addSubview(gunIcon)
 
         let guns = pilot.hero?.guns ?? []
-        icons = guns.map { weaponIcon($0.node) }
+        // The game's pictures; a level without them gets a drawing of the model.
+        icons = guns.map { pilot.hero?.icons[$0.name] ?? weaponIcon($0.node) }
         // Places as in the game: shotgun on top, then wrench, Molotov, (medkit), revolver.
         // The game lets you carry one long gun. Here the AK and pistol get the spare places to test.
         let places: [String?] = ["Shotgun", "Wrench", "Molotov", "Hands", "Revolver", "Pistol", nil, "AK"]
@@ -3117,7 +3135,8 @@ final class FlyView: SCNView {
     }
 
     private func icon(_ held: Int) -> UIImage? {
-        held >= 0 && held < icons.count ? icons[held] : UIImage(systemName: "hand.raised.fill")
+        if held >= 0, held < icons.count { return icons[held] }
+        return pilot.hero?.icons["Hands"] ?? UIImage(systemName: "hand.raised.fill")
     }
 
     private func openWheel() {
