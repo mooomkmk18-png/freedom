@@ -1,4 +1,4 @@
-// Freedom v0.29: walk around levels, view textures and animated characters, all from your own game files.
+// Freedom v0.30: walk around levels, view textures and animated characters, all from your own game files.
 // ZIP/TEX/PRM/ANM layout and skinning math follows the MIT-licensed decoders in github.com/kaustubhxd/ReFreedomFighters.
 import SwiftUI
 import SceneKit
@@ -7,8 +7,32 @@ import AVFoundation
 import GameController
 import simd
 
+// Which ways the screen may turn right now. Only the main menu is sideways only.
+final class AppDelegate: NSObject, UIApplicationDelegate {
+    static var allowed: UIInterfaceOrientationMask = .allButUpsideDown
+
+    func application(_ application: UIApplication,
+                     supportedInterfaceOrientationsFor window: UIWindow?) -> UIInterfaceOrientationMask {
+        AppDelegate.allowed
+    }
+}
+
+func turnScreen(_ mask: UIInterfaceOrientationMask) {
+    AppDelegate.allowed = mask
+    for case let scene as UIWindowScene in UIApplication.shared.connectedScenes {
+        var shown = scene.windows.first?.rootViewController
+        while let screen = shown {
+            screen.setNeedsUpdateOfSupportedInterfaceOrientations()
+            shown = screen.presentedViewController
+        }
+        scene.requestGeometryUpdate(.iOS(interfaceOrientations: mask))
+    }
+}
+
 @main
 struct FFLauncherApp: App {
+    @UIApplicationDelegateAdaptor(AppDelegate.self) private var delegate
+
     var body: some Scene {
         WindowGroup { LauncherView() }
     }
@@ -94,7 +118,7 @@ struct LauncherView: View {
             .sheet(item: $viewing) { level in
                 TextureView(level: level) { viewing = nil }
             }
-            .fullScreenCover(item: $running) { run in
+            .fullScreenCover(item: $running, onDismiss: { turnScreen(.allButUpsideDown) }) { run in
                 // Play Game opens the main menu, or the first mission if there are no menu files.
                 let fallback = levels.first(where: { $0.name.uppercased().hasPrefix("FF-C01A") }) ?? levels.first
                 if let level = run.level ?? levels.first(where: { $0.isMenu }) ?? fallback {
@@ -192,6 +216,7 @@ struct MenuHost: View {
                 .padding()
             }
         }
+        .onAppear { turnScreen(.landscape) }
         .task {
             let level = self.level
             let built = await Task.detached(priority: .userInitiated) {
