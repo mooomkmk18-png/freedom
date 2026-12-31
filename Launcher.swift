@@ -1,4 +1,4 @@
-// Freedom v0.27: walk around levels, view textures and animated characters, all from your own game files.
+// Freedom v0.28: walk around levels, view textures and animated characters, all from your own game files.
 // ZIP/TEX/PRM/ANM layout and skinning math follows the MIT-licensed decoders in github.com/kaustubhxd/ReFreedomFighters.
 import SwiftUI
 import SceneKit
@@ -10,7 +10,7 @@ import simd
 @main
 struct FFLauncherApp: App {
     var body: some Scene {
-        WindowGroup { LauncherView() }
+        WindowGroup { RootView() }
     }
 }
 
@@ -41,7 +41,7 @@ func findLevels() -> [Level] {
     for case let url as URL in files {
         if url.pathExtension.lowercased() == "zip",
            url.path.lowercased().contains("/scenes/"),
-           !["loader", "errormessages"].contains(url.deletingPathExtension().lastPathComponent.lowercased()) {
+           !["loader", "errormessages", "ff-startup"].contains(url.deletingPathExtension().lastPathComponent.lowercased()) {
             levels.append(Level(url: url))
         }
     }
@@ -49,6 +49,8 @@ func findLevels() -> [Level] {
 }
 
 struct LauncherView: View {
+    var close: (() -> Void)? = nil  // set when opened from the main menu
+    var note: String? = nil  // why there is no main menu
     @State private var levels: [Level] = []
     @State private var selected: Level?
     @State private var running: Run?
@@ -62,6 +64,9 @@ struct LauncherView: View {
                 Section {
                     Button("Play Game") { running = Run(level: nil) }
                         .disabled(levels.isEmpty)
+                }
+                if let note = note {
+                    Section { Text("Main menu: \(note)") }
                 }
                 Section("Custom launch") {
                     if levels.isEmpty {
@@ -88,6 +93,13 @@ struct LauncherView: View {
                 }
             }
             .navigationTitle("Freedom")
+            .toolbar {
+                ToolbarItem(placement: .navigationBarLeading) {
+                    if let close = close {
+                        Button("Menu", action: close)
+                    }
+                }
+            }
             .onAppear(perform: rescan)
             .sheet(item: $viewing) { level in
                 TextureView(level: level) { viewing = nil }
@@ -106,6 +118,463 @@ struct LauncherView: View {
         if selected == nil || !levels.contains(where: { $0 == selected }) {
             selected = levels.first
         }
+    }
+}
+
+// MARK: - Main menu
+
+// The menu is drawn from the game's own FF-StartUp files, laid out like the PC game
+// on its 640 x 360 screen.
+struct MenuArt {
+    let level: Level
+    let backdrop: UIImage
+    let credits: String
+}
+
+func findStartUp() -> Level? {
+    guard let files = FileManager.default.enumerator(at: documentsFolder(), includingPropertiesForKeys: nil) else { return nil }
+    for case let url as URL in files where url.lastPathComponent.lowercased() == "ff-startup.zip" {
+        return Level(url: url)
+    }
+    return nil
+}
+
+func loadMenuArt(_ level: Level) throws -> MenuArt {
+    let tex = try unzip(level.url, suffix: ".tex")
+    let textures = try listTextures(tex)
+    func picture(_ name: String, alpha: Bool) throws -> UIImage {
+        guard let found = textures.first(where: { $0.name == name }) else { throw GameError("The menu picture \(name) is missing.") }
+        return UIImage(cgImage: try decodeTexture(tex, found, keepAlpha: alpha))
+    }
+    // The street is stored in pieces. These are their places in a 640 wide picture.
+    let places: [(number: Int, x: Int, y: Int)] = [
+        (0, 0, 0), (1, 256, 0), (2, 512, 0), (3, 512, 128),
+        (179, 0, 256), (180, 128, 256), (181, 256, 256), (182, 384, 256), (183, 512, 256)]
+    var pieces: [(image: UIImage, x: Int, y: Int)] = []
+    for place in places {
+        pieces.append((try picture("FFstartmenu02_b#\(place.number)", alpha: false), place.x, place.y))
+    }
+    let top = try picture("FFscanlines_top#0", alpha: true)
+    let bottom = try picture("FFscanlines_bottom#0", alpha: true)
+
+    let format = UIGraphicsImageRendererFormat()
+    format.scale = 3
+    format.opaque = true
+    let size = CGSize(width: 640, height: 360)
+    let backdrop = UIGraphicsImageRenderer(size: size, format: format).image { context in
+        UIColor.black.setFill()
+        context.fill(CGRect(origin: .zero, size: size))
+        for piece in pieces {
+            piece.image.draw(in: CGRect(x: CGFloat(piece.x), y: CGFloat(piece.y - 36),
+                                        width: piece.image.size.width, height: piece.image.size.height))
+        }
+        // The striped shades that fade the picture out above and below.
+        top.draw(in: CGRect(x: 0, y: 82, width: 640, height: 64))
+        bottom.draw(in: CGRect(x: 0, y: 133, width: 640, height: 64))
+        context.fill(CGRect(x: 0, y: 0, width: 640, height: 83))
+        context.fill(CGRect(x: 0, y: 196, width: 640, height: 164))
+    }
+
+    // The names for the credits are in the text file.
+    var credits = ""
+    if let loc = try? unzip(level.url, suffix: ".loc"),
+       let mark = Data(loc).range(of: Data("CreditList\u{0}\u{1}All\u{0}\u{1}".utf8)) {
+        let rest = loc[mark.upperBound...].prefix(while: { $0 != 0 })
+        credits = String(decoding: rest, as: UTF8.self)
+    }
+    return MenuArt(level: level, backdrop: backdrop, credits: credits)
+}
+
+// The menu when the StartUp files are there, the plain launcher when they are not.
+struct RootView: View {
+    @State private var art: MenuArt?
+    @State private var looked = false
+    @State private var problem: String?
+    @Environment(\.scenePhase) private var phase
+
+    var body: some View {
+        Group {
+            if let art = art {
+                MainMenuView(art: art)
+            } else if looked {
+                LauncherView(note: problem)
+            } else {
+                Color.black.ignoresSafeArea()
+            }
+        }
+        .task { await look() }
+        .onChange(of: phase) { now in
+            // You may have just copied the files over in the Files app.
+            if now == .active, art == nil, looked { Task { await look() } }
+        }
+    }
+
+    private func look() async {
+        _ = findLevels()  // also makes the app's folder show up in Files
+        if let level = findStartUp() {
+            let built = await Task.detached(priority: .userInitiated) {
+                Result { try loadMenuArt(level) }
+            }.value
+            switch built {
+            case .success(let ready):
+                art = ready
+                problem = nil
+            case .failure(let error):
+                problem = error.localizedDescription
+            }
+        }
+        looked = true
+    }
+}
+
+enum MenuScreen: Equatable {
+    case main, single, difficulty, load, locations, delete
+    case options, keyboard, mouse, sound, graphic, autosave
+    case quit, credits
+
+    var title: String {
+        switch self {
+        case .main: return "GAME MENU"
+        case .single: return "SINGLE PLAYER"
+        case .difficulty: return "CHOOSE DIFFICULTY LEVEL"
+        case .load: return "LOAD GAME"
+        case .locations: return "LOCATIONS"
+        case .delete: return "DELETE PROFILE"
+        case .options: return "OPTIONS"
+        case .keyboard: return "KEYBOARD"
+        case .mouse: return "MOUSE"
+        case .sound: return "SOUND"
+        case .graphic: return "GRAPHIC"
+        case .autosave: return "AUTOSAVE"
+        case .quit: return "QUIT GAME"
+        case .credits: return ""
+        }
+    }
+
+    var back: MenuScreen? {
+        switch self {
+        case .main: return nil
+        case .single, .options, .quit, .credits: return .main
+        case .difficulty, .load, .delete: return .single
+        case .locations: return .load
+        case .keyboard, .mouse, .sound, .graphic, .autosave: return .options
+        }
+    }
+}
+
+// Grey text that turns white under your finger, like the PC menu under the mouse.
+struct MenuWord: ButtonStyle {
+    var bright = false
+    var tint = Color(white: 0.56)
+    let touched: () -> Void
+
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .foregroundColor(configuration.isPressed || bright ? .white : tint)
+            .contentShape(Rectangle())
+            .onChange(of: configuration.isPressed) { pressed in
+                if pressed { touched() }
+            }
+    }
+}
+
+struct MainMenuView: View {
+    let art: MenuArt
+    @State private var screen = MenuScreen.main
+    @State private var running: Run?
+    @State private var launcher = false
+    @State private var sounds: Sounds?
+    @State private var missing: String?
+    @State private var creditsStart = Date()
+    @AppStorage("profile") private var hasProfile = false
+    @AppStorage("profileName") private var profileName = "Player"
+    @AppStorage("difficulty") private var difficulty = 2
+    @AppStorage("effects") private var effects = 1.0
+    @AppStorage("showFPS") private var showFPS = true
+
+    private let difficulties = [
+        "DEMONSTRATOR: A WALK IN THE PARK", "REBEL: HAVE A BLAST",
+        "FREEDOM FIGHTER: YOU GOT WHAT IT TAKES?", "REVOLUTIONARY: AGAINST ALL ODDS"]
+    // The place names and their chapter numbers, from the game's text file.
+    private let places: [(name: String, chapter: Int)] = [
+        ("SOVIET DOMINATION", 2), ("IN A NEW YORK MINUTE", 3), ("BREAKING FREE!", 4),
+        ("DESPERATE REVENGE", 5), ("ENEMY WITHIN", 6), ("WINTER REVOLT", 7),
+        ("ON THIN ICE", 8), ("LIBERTY ISLAND", 9)]
+
+    var body: some View {
+        GeometryReader { space in
+            let s: CGFloat = space.size.width / 640
+            let middle: CGFloat = space.size.height / 2
+            ZStack(alignment: .topLeading) {
+                Color.black
+                Image(uiImage: art.backdrop)
+                    .resizable()
+                    .frame(width: 640 * s, height: 360 * s)
+                    .offset(y: middle - 180 * s)
+                if screen == .credits { creditRoll(s, middle) }
+                ZStack(alignment: .topLeading) {
+                    Color.clear
+                    words(s, middle)
+                }
+                .id(screen)
+                .transition(.opacity)
+                // Our own extra: the level picker and texture viewer.
+                if screen == .main {
+                    Button("LAUNCHER") { launcher = true }
+                        .font(.custom("Helvetica-Bold", size: 8 * s))
+                        .buttonStyle(MenuWord(tint: Color(white: 0.3), touched: tick))
+                        .padding(10)
+                        .offset(x: 540 * s, y: middle + 120 * s - 24)
+                }
+            }
+            .frame(width: space.size.width, height: space.size.height, alignment: .topLeading)
+            .clipped()
+        }
+        .ignoresSafeArea()
+        .statusBarHidden()
+        .onAppear {
+            if sounds == nil { sounds = Sounds(level: art.level.url) }
+        }
+        .fullScreenCover(item: $running) { run in
+            if let level = run.level {
+                WorldView(level: level) {
+                    running = nil
+                    screen = .main
+                }
+            }
+        }
+        .fullScreenCover(isPresented: $launcher) {
+            LauncherView(close: { launcher = false })
+        }
+    }
+
+    private func tick() { sounds?.play("Scroll_Item", 0.8) }
+
+    private func go(_ next: MenuScreen) {
+        sounds?.play("Select_Item", 0.9)
+        missing = nil
+        if next == .credits { creditsStart = Date() }
+        withAnimation(.easeInOut(duration: 0.25)) { screen = next }
+    }
+
+    // Puts something at a spot on the PC game's 640 x 360 screen.
+    private func at<Content: View>(_ x: CGFloat, _ y: CGFloat, _ s: CGFloat, _ middle: CGFloat,
+                                   @ViewBuilder _ content: () -> Content) -> some View {
+        content()
+            .fixedSize()
+            .frame(height: 30, alignment: .leading)
+            .offset(x: x * s, y: middle + (y - 180) * s - 15)
+    }
+
+    private func word(_ text: String, _ s: CGFloat, bright: Bool = false, size: CGFloat = 9.5,
+                      tint: Color = Color(white: 0.56), action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Text(text)
+                .font(.custom("Helvetica-Bold", size: size * s))
+                .frame(height: max(15 * s, 19))
+        }
+        .buttonStyle(MenuWord(bright: bright, tint: tint, touched: tick))
+    }
+
+    private func plain(_ text: String, _ s: CGFloat, white: Double = 0.56) -> some View {
+        Text(text)
+            .font(.custom("Helvetica-Bold", size: 9.5 * s))
+            .foregroundColor(Color(white: white))
+    }
+
+    private func line(_ y: CGFloat, _ s: CGFloat, _ middle: CGFloat) -> some View {
+        Rectangle()
+            .fill(Color(white: 0.4))
+            .frame(width: 270 * s, height: 1)
+            .offset(x: 217 * s, y: middle + (y - 180) * s)
+    }
+
+    @ViewBuilder
+    private func words(_ s: CGFloat, _ middle: CGFloat) -> some View {
+        at(217, 148, s, middle) {
+            Text(screen.title)
+                .font(.system(size: 16 * s, weight: .black))
+                .italic()
+                .foregroundColor(.white)
+        }
+        content(s, middle)
+        if let back = screen.back {
+            at(217, screen == .locations ? 294 : 272, s, middle) {
+                word("BACK", s, size: 8.5) { go(back) }
+            }
+        }
+        if let note = missing {
+            at(217, 312, s, middle) { plain(note, s, white: 0.7) }
+        }
+    }
+
+    @ViewBuilder
+    private func content(_ s: CGFloat, _ middle: CGFloat) -> some View {
+        switch screen {
+        case .main:
+            at(217, 167, s, middle) {
+                HStack(spacing: 7 * s) {
+                    word("SINGLE PLAYER", s, bright: true) { go(.single) }
+                    word("OPTIONS", s) { go(.options) }
+                    word("QUIT GAME", s) { go(.quit) }
+                    word("CREDITS", s) { go(.credits) }
+                }
+            }
+        case .single:
+            at(217, 167, s, middle) {
+                HStack(spacing: 7 * s) {
+                    word("NEW", s) { go(.difficulty) }
+                    word("LOAD", s) { go(.load) }
+                    word("DELETE PROFILE", s) { go(.delete) }
+                }
+            }
+        case .difficulty:
+            ForEach(difficulties.indices, id: \.self) { i in
+                at(217, 168 + CGFloat(i) * 17, s, middle) {
+                    word(difficulties[i], s) {
+                        difficulty = i
+                        hasProfile = true
+                        newGame()
+                    }
+                }
+            }
+        case .load:
+            profile(s, middle)
+            if hasProfile {
+                at(217, 240, s, middle) {
+                    word("START GAME", s) { go(.locations) }
+                }
+            }
+        case .delete:
+            profile(s, middle)
+            if hasProfile {
+                at(217, 240, s, middle) {
+                    word("DELETE PROFILE", s, tint: Color(red: 0.85, green: 0.55, blue: 0.1)) {
+                        hasProfile = false
+                        go(.single)
+                    }
+                }
+            }
+        case .locations:
+            ForEach(places.indices, id: \.self) { i in
+                at(217, 165 + CGFloat(i) * 15, s, middle) {
+                    word(places[i].name, s) { start(chapter: places[i].chapter) }
+                }
+            }
+        case .options:
+            at(217, 167, s, middle) {
+                HStack(spacing: 7 * s) {
+                    word("KEYBOARD", s) { go(.keyboard) }
+                    word("MOUSE", s) { go(.mouse) }
+                    word("SOUND", s) { go(.sound) }
+                    word("GRAPHIC", s) { go(.graphic) }
+                    word("AUTOSAVE", s) { go(.autosave) }
+                }
+            }
+        case .keyboard, .mouse:
+            at(217, 170, s, middle) { plain("This port uses touch and controllers.", s) }
+        case .sound:
+            at(217, 172, s, middle) {
+                HStack(spacing: 10 * s) {
+                    plain("EFFECTS", s, white: 1)
+                    Slider(value: $effects, in: 0...1)
+                        .tint(.white)
+                        .frame(width: 130 * s)
+                    plain("\(Int((effects * 99).rounded()))", s, white: 1)
+                }
+            }
+            at(217, 196, s, middle) { plain("MUSIC AND SPEECH ARE NOT IN YET", s) }
+        case .graphic:
+            at(217, 170, s, middle) {
+                word(showFPS ? "SHOW FPS: ON" : "SHOW FPS: OFF", s, bright: true) { showFPS.toggle() }
+            }
+        case .autosave:
+            at(217, 170, s, middle) { plain("AUTOSAVE: NOT IN YET", s) }
+        case .quit:
+            at(217, 167, s, middle) { plain("ARE YOU SURE?", s, white: 1) }
+            at(217, 186, s, middle) {
+                HStack(spacing: 10 * s) {
+                    word("NO", s, bright: true) { go(.main) }
+                    word("YES", s) { exit(0) }
+                }
+            }
+        case .credits:
+            EmptyView()
+        }
+    }
+
+    // The saved game as the PC menu shows it.
+    @ViewBuilder
+    private func profile(_ s: CGFloat, _ middle: CGFloat) -> some View {
+        if hasProfile {
+            at(217, 168, s, middle) {
+                TextField("Player", text: $profileName)
+                    .font(.custom("Helvetica-Bold", size: 9.5 * s))
+                    .foregroundColor(Color(white: 0.56))
+                    .autocorrectionDisabled()
+                    .frame(width: 130 * s)
+            }
+            line(177, s, middle)
+            at(217, 188, s, middle) { plain("ALL LOCATIONS UNLOCKED", s) }
+            at(217, 206, s, middle) {
+                HStack(spacing: 4 * s) {
+                    plain("DIFFICULTY:", s)
+                    plain(difficulties[max(0, min(3, difficulty))], s, white: 1)
+                }
+            }
+            line(215, s, middle)
+        } else {
+            at(217, 170, s, middle) { plain("No profiles found.", s) }
+        }
+    }
+
+    private func creditRoll(_ s: CGFloat, _ middle: CGFloat) -> some View {
+        TimelineView(.animation) { clock in
+            let gone = CGFloat(clock.date.timeIntervalSince(creditsStart)) * 14 * s
+            // Names come up from the bottom, lined up on their right edge.
+            let lines = CGFloat(art.credits.split(separator: "\n", omittingEmptySubsequences: false).count)
+            let tall: CGFloat = lines * 11 * s + 120 * s
+            Text(art.credits)
+                .font(.custom("Helvetica-Bold", size: 8.5 * s))
+                .foregroundColor(Color(white: 0.6))
+                .multilineTextAlignment(.trailing)
+                .fixedSize()
+                .frame(width: 220 * s, alignment: .trailing)
+                .offset(y: 120 * s - gone.truncatingRemainder(dividingBy: tall))
+                .frame(width: 220 * s, height: 110 * s, alignment: .top)
+                .clipped()
+                .mask(LinearGradient(colors: [.clear, .white, .white, .clear],
+                                     startPoint: .top, endPoint: .bottom))
+        }
+        .offset(x: 260 * s, y: middle + 30 * s)
+        .allowsHitTesting(false)
+    }
+
+    private func newGame() {
+        let levels = findLevels()
+        if let level = chapterLevel(1, in: levels) ?? levels.first {
+            sounds?.play("Select_Item", 0.9)
+            running = Run(level: level)
+        } else {
+            missing = "No levels yet. Copy your Scenes folder into Freedom."
+        }
+    }
+
+    private func start(chapter: Int) {
+        if let level = chapterLevel(chapter, in: findLevels()) {
+            sounds?.play("Select_Item", 0.9)
+            missing = nil
+            running = Run(level: level)
+        } else {
+            missing = "Copy the FF-C0\(chapter) level files into Scenes first."
+        }
+    }
+
+    private func chapterLevel(_ chapter: Int, in levels: [Level]) -> Level? {
+        let mine = levels.filter {
+            $0.name.uppercased().hasPrefix("FF-C0\(chapter)") && !$0.name.lowercased().contains("loader")
+        }
+        return mine.first(where: { $0.name.uppercased().hasSuffix("_MAIN") }) ?? mine.first
     }
 }
 
@@ -2027,6 +2496,9 @@ final class Sounds {
     func play(_ name: String, _ volume: Float = 1) {
         lock.lock()
         defer { lock.unlock() }
+        // The Effects slider in the menu.
+        let chosen = UserDefaults.standard.object(forKey: "effects") as? Double ?? 1
+        let volume = volume * Float(chosen)
         guard volume > 0.02, let buffer = buffers[name] else { return }
         // Eight pellets hitting at once should sound like one hit.
         let now = CACurrentMediaTime()
