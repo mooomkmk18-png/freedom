@@ -1,4 +1,4 @@
-// Freedom v0.23: walk around levels, view textures and animated characters, all from your own game files.
+// Freedom v0.24: walk around levels, view textures and animated characters, all from your own game files.
 // ZIP/TEX/PRM/ANM layout and skinning math follows the MIT-licensed decoders in github.com/kaustubhxd/ReFreedomFighters.
 import SwiftUI
 import SceneKit
@@ -1303,6 +1303,9 @@ func buildHero(_ prm: [UInt8], _ anm: [UInt8], _ tex: [UInt8], _ textures: [Int:
     if let node = try? buildGun(prm, tex, textures, objects, "Molotov") {
         hero.add(Gun(name: "Molotov", node: node, kind: .thrown, magazine: 10, spare: 0, delay: 0.9, damage: 15))
     }
+    if let node = try? buildGun(prm, tex, textures, objects, "FragGrenade") {
+        hero.add(Gun(name: "Grenade", node: node, kind: .thrown, magazine: 5, spare: 0, delay: 0.9, damage: 120))
+    }
     return hero
 }
 
@@ -1899,7 +1902,8 @@ final class Sounds {
         "Swing3", "Punch_Body_Weapon1", "Molotov_Throw1", "Molatov_Explode1", "Molatov_Explode2",
         "Molatov_Explode3", "Flame", "Road_Left_1", "Road_Left_2", "Road_Left_3", "Road_Right_1",
         "Road_Right_2", "Road_Right_3", "Flesh_1-DR1_85-4", "Flesh_3-DR1_85-11", "Male_Argh_Slim_1",
-        "Male_Grunt_2a-large", "Male_Agony_4-large", "BodyFall_1", "BodyFall_3", "Selector_On", "Select_Item", "Scroll_Item"]
+        "Male_Grunt_2a-large", "Male_Agony_4-large", "BodyFall_1", "BodyFall_3", "Selector_On", "Select_Item", "Scroll_Item",
+        "Grenade_Land", "Exp2", "Exp3"]
 
     init?(level: URL) {
         let folder = level.deletingLastPathComponent()
@@ -2355,7 +2359,8 @@ func levelNode(_ batch: LevelBatch, _ material: SCNMaterial) -> SCNNode {
 // The weapon pictures from the game's own screen, found among the level's textures.
 func weaponPictures(_ tex: [UInt8], _ textures: [Int: Texture]) -> [String: UIImage] {
     let names = ["Pistol": "BERETTA_on", "AK": "AK_on", "Shotgun": "SPAS12_on", "Revolver": "Magnum44_on",
-                 "Wrench": "WRENCH_on", "Molotov": "MOLOTOW_on", "Hands": "NONE_on"]
+                 "Wrench": "WRENCH_on", "Molotov": "MOLOTOW_on", "Grenade": "FRAGGRENADE_on",
+                 "Hands": "NONE_on"]
     var pictures: [String: UIImage] = [:]
     for (gun, name) in names {
         guard let texture = textures.values.first(where: { $0.name == name }),
@@ -2371,7 +2376,7 @@ func weaponPictures(_ tex: [UInt8], _ textures: [Int: Texture]) -> [String: UIIm
 func crosshairPictures(_ tex: [UInt8], _ textures: [Int: Texture]) -> [String: UIImage] {
     let names = ["Pistol": "Crosshair_Add_Gun_01a", "Revolver": "Crosshair_Add_Gun_01a",
                  "AK": "Crosshair_Add_Rifle_01a", "Shotgun": "Crosshair_Add_shotGun_01a",
-                 "Molotov": "Crosshair_Add_Grenade_01a"]
+                 "Molotov": "Crosshair_Add_Grenade_01a", "Grenade": "Crosshair_Add_Grenade_01a"]
     var pictures: [String: UIImage] = [:]
     for (gun, name) in names {
         guard let texture = textures.values.first(where: { $0.name == name }),
@@ -2547,6 +2552,9 @@ final class Pilot: NSObject, SCNSceneRendererDelegate {
     private var struck = false  // the swing has landed, or the bottle has left
     private var bottles: [(node: SCNNode, speed: SIMD3<Float>, age: Float)] = []
     private var fires: [(node: SCNNode, place: SIMD3<Float>, left: Float, tick: Float, damage: Int)] = []
+    private var grenades: [(node: SCNNode, speed: SIMD3<Float>, fuse: Float, puff: Float, damage: Int)] = []
+    private var trail: Float = 0  // time until a flying bottle drops its next bit of fire
+    private let smokeShape = dotPlane(30, dotImage(UIColor(white: 0.6, alpha: 0.6), UIColor(white: 0.5, alpha: 0)))
     var soldiers: [Soldier] = []
     private var hitLeft: Float = 0  // how long the crosshair stays red
     var hudChanged: ((Hud) -> Void)?
@@ -2690,6 +2698,7 @@ final class Pilot: NSObject, SCNSceneRendererDelegate {
                     actionLength = gun.kind == .melee ? 0.34 : 0.64
                     action = actionLength
                     struck = false
+                    fireTapped = false  // one tap, one swing or throw
                     cooldown = gun.delay
                     armsUp = gun.delay
                     sounds?.play(gun.kind == .melee ? "Swing\(Int.random(in: 1...3))" : "Molotov_Throw1", 0.8)
@@ -2725,6 +2734,7 @@ final class Pilot: NSObject, SCNSceneRendererDelegate {
             }
         }
         burn(step)
+        fly(step)
         // A tap during the short gap between shots still counts.
         if gun == nil || cooldown == 0 || shot { fireTapped = false }
         reloadPressed = false
@@ -2865,7 +2875,13 @@ final class Pilot: NSObject, SCNSceneRendererDelegate {
                 }
             }
             if swung, let gun = gun { swing(solid, damage: gun.damage) }
-            if thrown, let gun = gun { throwBottle(look, held: gun) }
+            if thrown, let gun = gun {
+                if gun.name == "Grenade" {
+                    throwGrenade(look, held: gun)
+                } else {
+                    throwBottle(look, held: gun)
+                }
+            }
         }
         shown = camera.simdPosition
 
@@ -2932,17 +2948,22 @@ final class Pilot: NSObject, SCNSceneRendererDelegate {
         }
     }
 
-    private func throwBottle(_ look: SIMD3<Float>, held: Gun) {
-        guard let world = marks?.parent else { return }
+    // Puts a copy of what he's throwing at his hand, unless a wall is in between.
+    private func leaveHand(_ held: Gun) -> SCNNode {
         let node = held.node.clone()
         node.isHidden = false
         let forward = SIMD3<Float>(-sin(yaw), 0, -cos(yaw))
         let right = SIMD3<Float>(cos(yaw), 0, -sin(yaw))
-        // Start at his hand, unless a wall is in between.
         let head = feet + SIMD3<Float>(0, 150, 0)
         let ahead: SIMD3<Float> = forward * 40 + right * 20
         let clear = (solid?.reach(head, head + ahead) ?? 1) >= 1
         node.simdPosition = clear ? head + ahead : head
+        return node
+    }
+
+    private func throwBottle(_ look: SIMD3<Float>, held: Gun) {
+        guard let world = marks?.parent else { return }
+        let node = leaveHand(held)
         useGameFire()
         let rag = SCNNode(geometry: flameShape)
         rag.simdScale = SIMD3<Float>(0.35, 0.5, 0.35)
@@ -2956,6 +2977,11 @@ final class Pilot: NSObject, SCNSceneRendererDelegate {
     // Flying bottles and the fires they leave.
     private func burn(_ step: Float) {
         guard let solid = solid else { return }
+        trail -= step
+        if trail <= 0 {
+            trail = 0.03
+            for bottle in bottles { puff(flameShape, at: bottle.node.simdPosition, size: 0.45, grow: 0.2, time: 0.3) }
+        }
         for i in bottles.indices.reversed() {
             var bottle = bottles[i]
             let from = bottle.node.simdPosition
@@ -3012,6 +3038,84 @@ final class Pilot: NSObject, SCNSceneRendererDelegate {
             if fires[i].left <= 0 {
                 fires[i].node.removeFromParentNode()
                 fires.remove(at: i)
+            }
+        }
+    }
+
+    // A short-lived picture that fades away: fire trails, smoke and blasts.
+    private func puff(_ shape: SCNPlane, at place: SIMD3<Float>, size: Float, grow: CGFloat, time: TimeInterval) {
+        guard let world = marks?.parent else { return }
+        let node = SCNNode(geometry: shape)
+        node.simdPosition = place
+        node.simdScale = SIMD3<Float>(size, size, size)
+        node.constraints = [SCNBillboardConstraint()]
+        world.addChildNode(node)
+        node.runAction(.sequence([.group([.scale(to: grow, duration: time), .fadeOut(duration: time)]),
+                                  .removeFromParentNode()]))
+    }
+
+    private func throwGrenade(_ look: SIMD3<Float>, held: Gun) {
+        guard let world = marks?.parent else { return }
+        useGameFire()
+        let node = leaveHand(held)
+        world.addChildNode(node)
+        // The PC game goes off about 3.4 seconds after the throw.
+        grenades.append((node, look * 1100 + SIMD3<Float>(0, 250, 0), 3.4, 0, held.damage))
+    }
+
+    // Grenades bounce and roll until the fuse runs out.
+    private func fly(_ step: Float) {
+        guard let solid = solid, step > 0 else { return }
+        for i in grenades.indices.reversed() {
+            var grenade = grenades[i]
+            grenade.fuse -= step
+            grenade.puff -= step
+            grenade.speed.y -= 1200 * step
+            let from = grenade.node.simdPosition
+            var to = from + grenade.speed * step
+            let found = solid.cast(from, to)
+            if found.part < 1 {
+                // Face the side it came from, then bounce and lose most of the speed.
+                let normal = simd_dot(found.normal, grenade.speed) > 0 ? -found.normal : found.normal
+                let into = simd_dot(grenade.speed, normal)
+                if into < -150 { sounds?.play("Grenade_Land", loudness(from) * 0.8) }
+                grenade.speed = (grenade.speed - normal * (2 * into)) * 0.45
+                to = from + (to - from) * found.part + normal * 4
+            }
+            grenade.node.simdPosition = to
+            if simd_length(grenade.speed) > 60 {
+                grenade.node.simdEulerAngles += SIMD3<Float>(step * 8, 0, 0)
+            }
+            if grenade.puff <= 0 {
+                grenade.puff = 0.08
+                puff(smokeShape, at: to, size: 0.5, grow: 1.4, time: 0.7)
+            }
+            if grenade.fuse <= 0 {
+                grenade.node.removeFromParentNode()
+                grenades.remove(at: i)
+                explode(solid, to, damage: grenade.damage)
+            } else {
+                grenades[i] = grenade
+            }
+        }
+    }
+
+    private func explode(_ solid: Solid, _ place: SIMD3<Float>, damage: Int) {
+        let middle = place + SIMD3<Float>(0, 40, 0)
+        puff(flameShape, at: middle, size: 1.5, grow: 7, time: 0.35)
+        for _ in 0..<8 {
+            let off = SIMD3<Float>(Float.random(in: -90...90), Float.random(in: 0...120), Float.random(in: -90...90))
+            puff(flameShape, at: middle + off, size: 1, grow: 3, time: 0.5)
+            puff(smokeShape, at: middle + off, size: 2, grow: 8, time: 1.6)
+        }
+        sounds?.play(Bool.random() ? "Exp2" : "Exp3", max(0.15, loudness(place)))
+        for soldier in soldiers where soldier.alive {
+            let body = soldier.node.simdPosition + SIMD3<Float>(0, 90, 0)
+            let far = simd_distance(body, middle)
+            // Walls give cover; further away hurts less.
+            if far < 450, solid.reach(middle, body) >= 1 {
+                hurt(soldier, Int(Float(damage) * min(1, 1.3 - far / 450)), "SPINE", place)
+                hitLeft = 0.15
             }
         }
     }
@@ -3322,7 +3426,7 @@ final class FlyView: SCNView {
         icons = guns.map { pilot.hero?.icons[$0.name] ?? weaponIcon($0.node) }
         // Places as in the game: shotgun on top, then wrench, Molotov, (medkit), revolver.
         // The game lets you carry one long gun. Here the AK and pistol get the spare places to test.
-        let places: [String?] = ["Shotgun", "Wrench", "Molotov", "Hands", "Revolver", "Pistol", nil, "AK"]
+        let places: [String?] = ["Shotgun", "Wrench", "Molotov", "Hands", "Revolver", "Pistol", "Grenade", "AK"]
         slots = places.map { name -> Int? in
             if name == "Hands" { return -1 }
             return guns.firstIndex { $0.name == name }
