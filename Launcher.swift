@@ -1,4 +1,4 @@
-// Freedom v0.26: walk around levels, view textures and animated characters, all from your own game files.
+// Freedom v0.27: walk around levels, view textures and animated characters, all from your own game files.
 // ZIP/TEX/PRM/ANM layout and skinning math follows the MIT-licensed decoders in github.com/kaustubhxd/ReFreedomFighters.
 import SwiftUI
 import SceneKit
@@ -1186,7 +1186,7 @@ final class Hero {
             // Let go: the whole body crouches, jumps and throws overhand.
             model.pose(throwing, time: progress * Float(throwing.length))
         } else if let progress = action,
-                  let swing = self.clip("CC_Tonfa_Right_Swing") ?? self.clip("UB_Punch_Baseballbat") {
+                  let swing = self.clip("CC_Punch_Head_01") ?? self.clip("UB_Punch_Baseballbat") {
             // Standing still he puts his whole body into the swing; on the move only the top half does.
             let still = motion == .stand || motion == .sneak
             let top = still ? nil : self.clip("UB_Aim_Rifle").map { aim in Set(aim.tracks.map { $0.row }) }
@@ -1296,9 +1296,7 @@ func buildHero(_ prm: [UInt8], _ anm: [UInt8], _ tex: [UInt8], _ textures: [Int:
     if parts.isEmpty { return nil }
 
     let animation = try AnimationFile(anm)
-    var clips = try animation.clips(for: first, bones: bones, rows: rows)
-    // The wrench swing in the PC game is stored with the police's animations.
-    if let swing = animation.borrow("CC_Tonfa_Right_Swing", bones: bones, rows: rows) { clips.append(swing) }
+    let clips = try animation.clips(for: first, bones: bones, rows: rows)
     let hero = Hero(CharacterModel(body: body, parts: parts, bones: bones, animation: animation,
                                    clips: clips, skipped: 0))
     // Magazine sizes and fire rates are our own numbers, not the game's.
@@ -2720,8 +2718,8 @@ final class Pilot: NSObject, SCNSceneRendererDelegate {
             if !gun.shoots {
                 if action > 0 {
                     action = max(0, action - step)
-                    // A swing connects half way; a throw leaves the hand near the end of the jump.
-                    let lands = actionLength * (gun.kind == .melee ? 0.5 : 0.12)
+                    // A swing connects about a third in; a throw leaves the hand near the end of the jump.
+                    let lands = actionLength * (gun.kind == .melee ? 0.65 : 0.12)
                     if !struck, action <= lands, gun.kind == .melee || hero.loaded > 0 {
                         struck = true
                         if gun.kind == .melee {
@@ -2733,7 +2731,7 @@ final class Pilot: NSObject, SCNSceneRendererDelegate {
                     }
                 } else if gun.kind == .melee {
                     if pulled, cooldown == 0 {
-                        actionLength = 0.55
+                        actionLength = 0.5  // the swing is 12 frames at 25 a second
                         action = actionLength
                         struck = false
                         fireTapped = false  // one tap, one swing
