@@ -1,4 +1,4 @@
-// Freedom v0.28: walk around levels, view textures and animated characters, all from your own game files.
+// Freedom v0.29: walk around levels, view textures and animated characters, all from your own game files.
 // ZIP/TEX/PRM/ANM layout and skinning math follows the MIT-licensed decoders in github.com/kaustubhxd/ReFreedomFighters.
 import SwiftUI
 import SceneKit
@@ -10,7 +10,7 @@ import simd
 @main
 struct FFLauncherApp: App {
     var body: some Scene {
-        WindowGroup { RootView() }
+        WindowGroup { LauncherView() }
     }
 }
 
@@ -18,6 +18,8 @@ struct Level: Identifiable, Hashable {
     let url: URL
     var id: URL { url }
     var name: String { url.deletingPathExtension().lastPathComponent }
+    var isMenu: Bool { name.lowercased() == "ff-startup" }
+    var title: String { isMenu ? "Main Menu (\(name))" : name }
 }
 
 // level == nil means start the game normally, from the beginning.
@@ -41,7 +43,7 @@ func findLevels() -> [Level] {
     for case let url as URL in files {
         if url.pathExtension.lowercased() == "zip",
            url.path.lowercased().contains("/scenes/"),
-           !["loader", "errormessages", "ff-startup"].contains(url.deletingPathExtension().lastPathComponent.lowercased()) {
+           !["loader", "errormessages"].contains(url.deletingPathExtension().lastPathComponent.lowercased()) {
             levels.append(Level(url: url))
         }
     }
@@ -49,8 +51,6 @@ func findLevels() -> [Level] {
 }
 
 struct LauncherView: View {
-    var close: (() -> Void)? = nil  // set when opened from the main menu
-    var note: String? = nil  // why there is no main menu
     @State private var levels: [Level] = []
     @State private var selected: Level?
     @State private var running: Run?
@@ -65,15 +65,12 @@ struct LauncherView: View {
                     Button("Play Game") { running = Run(level: nil) }
                         .disabled(levels.isEmpty)
                 }
-                if let note = note {
-                    Section { Text("Main menu: \(note)") }
-                }
                 Section("Custom launch") {
                     if levels.isEmpty {
                         Text("No levels yet. Copy your Scenes folder into Freedom using the Files app, then tap Rescan.")
                     } else {
                         Picker("Level", selection: $selected) {
-                            ForEach(levels) { Text($0.name).tag(Optional($0)) }
+                            ForEach(levels) { Text($0.title).tag(Optional($0)) }
                         }
                         .pickerStyle(.navigationLink)
                     }
@@ -93,21 +90,19 @@ struct LauncherView: View {
                 }
             }
             .navigationTitle("Freedom")
-            .toolbar {
-                ToolbarItem(placement: .navigationBarLeading) {
-                    if let close = close {
-                        Button("Menu", action: close)
-                    }
-                }
-            }
             .onAppear(perform: rescan)
             .sheet(item: $viewing) { level in
                 TextureView(level: level) { viewing = nil }
             }
             .fullScreenCover(item: $running) { run in
-                // A normal start opens the first mission.
-                if let level = run.level ?? levels.first(where: { $0.name.uppercased().hasPrefix("FF-C01A") }) ?? levels.first {
-                    WorldView(level: level) { running = nil }
+                // Play Game opens the main menu, or the first mission if there are no menu files.
+                let fallback = levels.first(where: { $0.name.uppercased().hasPrefix("FF-C01A") }) ?? levels.first
+                if let level = run.level ?? levels.first(where: { $0.isMenu }) ?? fallback {
+                    if level.isMenu {
+                        MenuHost(level: level) { running = nil }
+                    } else {
+                        WorldView(level: level) { running = nil }
+                    }
                 }
             }
         }
@@ -129,14 +124,6 @@ struct MenuArt {
     let level: Level
     let backdrop: UIImage
     let credits: String
-}
-
-func findStartUp() -> Level? {
-    guard let files = FileManager.default.enumerator(at: documentsFolder(), includingPropertiesForKeys: nil) else { return nil }
-    for case let url as URL in files where url.lastPathComponent.lowercased() == "ff-startup.zip" {
-        return Level(url: url)
-    }
-    return nil
 }
 
 func loadMenuArt(_ level: Level) throws -> MenuArt {
@@ -185,50 +172,80 @@ func loadMenuArt(_ level: Level) throws -> MenuArt {
     return MenuArt(level: level, backdrop: backdrop, credits: credits)
 }
 
-// The menu when the StartUp files are there, the plain launcher when they are not.
-struct RootView: View {
+// Reads the menu's pictures, then shows it.
+struct MenuHost: View {
+    let level: Level
+    let close: () -> Void
     @State private var art: MenuArt?
-    @State private var looked = false
     @State private var problem: String?
-    @Environment(\.scenePhase) private var phase
 
     var body: some View {
-        Group {
+        ZStack(alignment: .topLeading) {
+            Color.black.ignoresSafeArea()
             if let art = art {
-                MainMenuView(art: art)
-            } else if looked {
-                LauncherView(note: problem)
+                MainMenuView(art: art, close: close)
             } else {
-                Color.black.ignoresSafeArea()
+                VStack(alignment: .leading) {
+                    Button("Back", action: close).buttonStyle(.borderedProminent)
+                    Text(problem ?? "Loading menu...").foregroundColor(.white)
+                }
+                .padding()
             }
         }
-        .task { await look() }
-        .onChange(of: phase) { now in
-            // You may have just copied the files over in the Files app.
-            if now == .active, art == nil, looked { Task { await look() } }
-        }
-    }
-
-    private func look() async {
-        _ = findLevels()  // also makes the app's folder show up in Files
-        if let level = findStartUp() {
+        .task {
+            let level = self.level
             let built = await Task.detached(priority: .userInitiated) {
                 Result { try loadMenuArt(level) }
             }.value
             switch built {
-            case .success(let ready):
-                art = ready
-                problem = nil
-            case .failure(let error):
-                problem = error.localizedDescription
+            case .success(let ready): art = ready
+            case .failure(let error): problem = error.localizedDescription
             }
         }
-        looked = true
     }
 }
 
+// One player's own saved data.
+struct Profile: Codable, Identifiable {
+    var id = UUID()
+    var name: String
+    var difficulty: Int
+    var unlocked = 1  // highest chapter reached, 1 to 9
+}
+
+func loadProfiles() -> [Profile] {
+    guard let data = UserDefaults.standard.data(forKey: "profiles"),
+          let list = try? JSONDecoder().decode([Profile].self, from: data) else { return [] }
+    return list
+}
+
+func saveProfiles(_ list: [Profile]) {
+    if let data = try? JSONEncoder().encode(list) {
+        UserDefaults.standard.set(data, forKey: "profiles")
+    }
+}
+
+// PC saves come as files named 1.1, 1.2 and 1.3. The .1.1 one is packed with DEFLATE
+// after 21 bytes and names the level the player is on.
+func findPCSaves() -> [String] {
+    guard let files = FileManager.default.enumerator(at: documentsFolder(), includingPropertiesForKeys: nil) else { return [] }
+    var names: [String] = []
+    for case let url as URL in files {
+        let file = url.lastPathComponent
+        guard file == "1.1" || file.hasSuffix(".1.1"),
+              let data = try? Data(contentsOf: url), data.count > 21,
+              let plain = try? (data.subdata(in: 21..<data.count) as NSData).decompressed(using: .zlib),
+              (plain as Data).range(of: Data("SinglePlayer".utf8)) != nil else { continue }
+        // The profile is named after the file, or after its folder when the file is just "1.1".
+        var name = file == "1.1" ? url.deletingLastPathComponent().lastPathComponent : String(file.dropLast(4))
+        if ["documents", "saves"].contains(name.lowercased()) { name = "PC Save" }
+        names.append(name)
+    }
+    return names
+}
+
 enum MenuScreen: Equatable {
-    case main, single, difficulty, load, locations, delete
+    case main, single, difficulty, name, load, locations, delete
     case options, keyboard, mouse, sound, graphic, autosave
     case quit, credits
 
@@ -237,6 +254,7 @@ enum MenuScreen: Equatable {
         case .main: return "GAME MENU"
         case .single: return "SINGLE PLAYER"
         case .difficulty: return "CHOOSE DIFFICULTY LEVEL"
+        case .name: return "ENTER PROFILE NAME"
         case .load: return "LOAD GAME"
         case .locations: return "LOCATIONS"
         case .delete: return "DELETE PROFILE"
@@ -257,6 +275,7 @@ enum MenuScreen: Equatable {
         case .single, .options, .quit, .credits: return .main
         case .difficulty, .load, .delete: return .single
         case .locations: return .load
+        case .name: return .difficulty
         case .keyboard, .mouse, .sound, .graphic, .autosave: return .options
         }
     }
@@ -280,15 +299,16 @@ struct MenuWord: ButtonStyle {
 
 struct MainMenuView: View {
     let art: MenuArt
+    let close: () -> Void
     @State private var screen = MenuScreen.main
     @State private var running: Run?
-    @State private var launcher = false
+    @State private var profiles: [Profile] = []
+    @State private var chosen = 0
+    @State private var newName = ""
+    @State private var newDifficulty = 2
     @State private var sounds: Sounds?
     @State private var missing: String?
     @State private var creditsStart = Date()
-    @AppStorage("profile") private var hasProfile = false
-    @AppStorage("profileName") private var profileName = "Player"
-    @AppStorage("difficulty") private var difficulty = 2
     @AppStorage("effects") private var effects = 1.0
     @AppStorage("showFPS") private var showFPS = true
 
@@ -318,14 +338,6 @@ struct MainMenuView: View {
                 }
                 .id(screen)
                 .transition(.opacity)
-                // Our own extra: the level picker and texture viewer.
-                if screen == .main {
-                    Button("LAUNCHER") { launcher = true }
-                        .font(.custom("Helvetica-Bold", size: 8 * s))
-                        .buttonStyle(MenuWord(tint: Color(white: 0.3), touched: tick))
-                        .padding(10)
-                        .offset(x: 540 * s, y: middle + 120 * s - 24)
-                }
             }
             .frame(width: space.size.width, height: space.size.height, alignment: .topLeading)
             .clipped()
@@ -334,6 +346,7 @@ struct MainMenuView: View {
         .statusBarHidden()
         .onAppear {
             if sounds == nil { sounds = Sounds(level: art.level.url) }
+            profiles = loadProfiles()
         }
         .fullScreenCover(item: $running) { run in
             if let level = run.level {
@@ -342,9 +355,6 @@ struct MainMenuView: View {
                     screen = .main
                 }
             }
-        }
-        .fullScreenCover(isPresented: $launcher) {
-            LauncherView(close: { launcher = false })
         }
     }
 
@@ -391,7 +401,8 @@ struct MainMenuView: View {
 
     @ViewBuilder
     private func words(_ s: CGFloat, _ middle: CGFloat) -> some View {
-        at(217, 148, s, middle) {
+        // The name screen sits higher so the keyboard does not cover it.
+        at(217, screen == .name ? 92 : 148, s, middle) {
             Text(screen.title)
                 .font(.system(size: 16 * s, weight: .black))
                 .italic()
@@ -399,7 +410,7 @@ struct MainMenuView: View {
         }
         content(s, middle)
         if let back = screen.back {
-            at(217, screen == .locations ? 294 : 272, s, middle) {
+            at(217, screen == .locations ? 294 : (screen == .name ? 154 : 272), s, middle) {
                 word("BACK", s, size: 8.5) { go(back) }
             }
         }
@@ -432,33 +443,56 @@ struct MainMenuView: View {
             ForEach(difficulties.indices, id: \.self) { i in
                 at(217, 168 + CGFloat(i) * 17, s, middle) {
                     word(difficulties[i], s) {
-                        difficulty = i
-                        hasProfile = true
-                        newGame()
+                        newDifficulty = i
+                        newName = ""
+                        go(.name)
                     }
                 }
             }
+        case .name:
+            at(217, 112, s, middle) {
+                TextField("Player", text: $newName)
+                    .font(.custom("Helvetica-Bold", size: 11 * s))
+                    .foregroundColor(.white)
+                    .autocorrectionDisabled()
+                    .submitLabel(.done)
+                    .onSubmit(create)
+                    .frame(width: 200 * s)
+            }
+            line(121, s, middle)
+            at(217, 134, s, middle) {
+                word("CREATE PROFILE", s, bright: true, action: create)
+            }
         case .load:
-            profile(s, middle)
-            if hasProfile {
-                at(217, 240, s, middle) {
-                    word("START GAME", s) { go(.locations) }
+            profileCard(s, middle)
+            if let profile = current {
+                at(217, 238, s, middle) {
+                    word("START GAME", s) {
+                        // A new profile has no places to pick yet: it starts at the beginning.
+                        if profile.unlocked > 1 { go(.locations) } else { start(chapter: 1) }
+                    }
                 }
             }
+            at(217, 255, s, middle) {
+                word("IMPORT PC SAVE", s, action: importSaves)
+            }
         case .delete:
-            profile(s, middle)
-            if hasProfile {
+            profileCard(s, middle)
+            if current != nil {
                 at(217, 240, s, middle) {
                     word("DELETE PROFILE", s, tint: Color(red: 0.85, green: 0.55, blue: 0.1)) {
-                        hasProfile = false
+                        profiles.remove(at: min(chosen, profiles.count - 1))
+                        chosen = 0
+                        saveProfiles(profiles)
                         go(.single)
                     }
                 }
             }
         case .locations:
-            ForEach(places.indices, id: \.self) { i in
+            let available = places.filter { $0.chapter <= (current?.unlocked ?? 1) }
+            ForEach(available.indices, id: \.self) { i in
                 at(217, 165 + CGFloat(i) * 15, s, middle) {
-                    word(places[i].name, s) { start(chapter: places[i].chapter) }
+                    word(available[i].name, s) { start(chapter: available[i].chapter) }
                 }
             }
         case .options:
@@ -495,7 +529,7 @@ struct MainMenuView: View {
             at(217, 186, s, middle) {
                 HStack(spacing: 10 * s) {
                     word("NO", s, bright: true) { go(.main) }
-                    word("YES", s) { exit(0) }
+                    word("YES", s, action: close)
                 }
             }
         case .credits:
@@ -503,29 +537,64 @@ struct MainMenuView: View {
         }
     }
 
+    private var current: Profile? {
+        profiles.indices.contains(chosen) ? profiles[chosen] : profiles.first
+    }
+
     // The saved game as the PC menu shows it.
     @ViewBuilder
-    private func profile(_ s: CGFloat, _ middle: CGFloat) -> some View {
-        if hasProfile {
-            at(217, 168, s, middle) {
-                TextField("Player", text: $profileName)
-                    .font(.custom("Helvetica-Bold", size: 9.5 * s))
-                    .foregroundColor(Color(white: 0.56))
-                    .autocorrectionDisabled()
-                    .frame(width: 130 * s)
+    private func profileCard(_ s: CGFloat, _ middle: CGFloat) -> some View {
+        if let profile = current {
+            at(217, 168, s, middle) { plain(profile.name, s) }
+            at(390, 168, s, middle) {
+                plain("Save game \(min(chosen, profiles.count - 1) + 1) of \(profiles.count)", s, white: 1)
+            }
+            if profiles.count > 1 {
+                at(190, 168, s, middle) {
+                    word("<", s, bright: true, size: 13) { chosen = (chosen + profiles.count - 1) % profiles.count }
+                }
+                at(496, 168, s, middle) {
+                    word(">", s, bright: true, size: 13) { chosen = (chosen + 1) % profiles.count }
+                }
             }
             line(177, s, middle)
-            at(217, 188, s, middle) { plain("ALL LOCATIONS UNLOCKED", s) }
+            at(217, 188, s, middle) { plain(progress(profile.unlocked), s) }
             at(217, 206, s, middle) {
                 HStack(spacing: 4 * s) {
-                    plain("DIFFICULTY:", s)
-                    plain(difficulties[max(0, min(3, difficulty))], s, white: 1)
+                    plain("DIFFICULTY SETTINGS:", s)
+                    plain(difficulties[max(0, min(3, profile.difficulty))], s, white: 1)
                 }
             }
             line(215, s, middle)
         } else {
             at(217, 170, s, middle) { plain("No profiles found.", s) }
         }
+    }
+
+    private func progress(_ unlocked: Int) -> String {
+        if unlocked >= 9 { return "ALL LOCATIONS UNLOCKED" }
+        if unlocked <= 1 { return "NEW GAME" }
+        return "LOCATIONS UNLOCKED: \(unlocked - 1) OF 8"
+    }
+
+    private func create() {
+        let typed = newName.trimmingCharacters(in: .whitespacesAndNewlines)
+        profiles.append(Profile(name: typed.isEmpty ? "Player" : typed, difficulty: newDifficulty))
+        chosen = profiles.count - 1
+        saveProfiles(profiles)
+        go(.load)
+    }
+
+    private func importSaves() {
+        let found = findPCSaves()
+        for name in found where !profiles.contains(where: { $0.name == name }) {
+            // The save does not tell which places are open, so an imported one opens them all.
+            profiles.append(Profile(name: name, difficulty: 2, unlocked: 9))
+            chosen = profiles.count - 1
+        }
+        saveProfiles(profiles)
+        sounds?.play("Select_Item", 0.9)
+        missing = found.isEmpty ? "Put your 1.1, 1.2 and 1.3 save files in Freedom/Saves first." : nil
     }
 
     private func creditRoll(_ s: CGFloat, _ middle: CGFloat) -> some View {
@@ -548,16 +617,6 @@ struct MainMenuView: View {
         }
         .offset(x: 260 * s, y: middle + 30 * s)
         .allowsHitTesting(false)
-    }
-
-    private func newGame() {
-        let levels = findLevels()
-        if let level = chapterLevel(1, in: levels) ?? levels.first {
-            sounds?.play("Select_Item", 0.9)
-            running = Run(level: level)
-        } else {
-            missing = "No levels yet. Copy your Scenes folder into Freedom."
-        }
     }
 
     private func start(chapter: Int) {
