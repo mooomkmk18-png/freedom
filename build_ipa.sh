@@ -19,8 +19,8 @@ cat > "$APP/Info.plist" <<'PLIST'
   <key>CFBundleName</key><string>Freedom</string>
   <key>CFBundleDisplayName</key><string>Freedom</string>
   <key>CFBundlePackageType</key><string>APPL</string>
-  <key>CFBundleShortVersionString</key><string>0.28</string>
-  <key>CFBundleVersion</key><string>24</string>
+  <key>CFBundleShortVersionString</key><string>0.29</string>
+  <key>CFBundleVersion</key><string>25</string>
   <key>CFBundleSupportedPlatforms</key><array><string>iPhoneOS</string></array>
   <key>MinimumOSVersion</key><string>16.0</string>
   <key>LSRequiresIPhoneOS</key><true/>
