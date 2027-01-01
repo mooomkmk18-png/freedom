@@ -1,4 +1,4 @@
-// Freedom v0.30: walk around levels, view textures and animated characters, all from your own game files.
+// Freedom v0.31: walk around levels, view textures and animated characters, all from your own game files.
 // ZIP/TEX/PRM/ANM layout and skinning math follows the MIT-licensed decoders in github.com/kaustubhxd/ReFreedomFighters.
 import SwiftUI
 import SceneKit
@@ -1854,16 +1854,16 @@ func buildHero(_ prm: [UInt8], _ anm: [UInt8], _ tex: [UInt8], _ textures: [Int:
                                    clips: clips, skipped: 0))
     // Magazine sizes and fire rates are our own numbers, not the game's.
     if let node = try? buildGun(prm, tex, textures, objects, "GunBeretta92") {
-        hero.add(Gun(name: "Pistol", node: node, kind: .sidearm, magazine: 15, spare: 90, delay: 0.22, damage: 34))
+        hero.add(Gun(name: "Pistol", node: node, kind: .sidearm, magazine: 17, spare: 90, delay: 0.22, damage: 30))
     }
     if let node = try? buildGun(prm, tex, textures, objects, "RifleKalasnikovAK2K") {
         hero.add(Gun(name: "AK", node: node, kind: .long, magazine: 30, spare: 180, delay: 0.1, automatic: true,
-                     damage: 25, aimClip: "UB_Aim_Rifle", reload: "UB_Reload_Rifle"))
+                     damage: 20, aimClip: "UB_Aim_Rifle", reload: "UB_Reload_Rifle"))
     }
     // Shotgun and revolver counts are the ones on screen in the PC game.
     if let node = try? buildGun(prm, tex, textures, objects, "RifleFranchiSpas12") {
-        hero.add(Gun(name: "Shotgun", node: node, kind: .long, magazine: 8, spare: 52, delay: 0.3, damage: 14,
-                     pellets: 8, oneByOne: true, aimClip: "UB_Aim_Pumpgun", reload: "UB_Reload_Pumpgun"))
+        hero.add(Gun(name: "Shotgun", node: node, kind: .long, magazine: 8, spare: 52, delay: 0.3, damage: 20,
+                     pellets: 5, oneByOne: true, aimClip: "UB_Aim_Pumpgun", reload: "UB_Reload_Pumpgun"))
     }
     if let node = try? buildGun(prm, tex, textures, objects, "Magnum44") {
         hero.add(Gun(name: "Revolver", node: node, kind: .sidearm, magazine: 6, spare: 24, delay: 0.45, damage: 60,
@@ -2584,7 +2584,7 @@ final class Sounds {
         let chosen = UserDefaults.standard.object(forKey: "effects") as? Double ?? 1
         let volume = volume * Float(chosen)
         guard volume > 0.02, let buffer = buffers[name] else { return }
-        // Eight pellets hitting at once should sound like one hit.
+        // Several pellets hitting at once should sound like one hit.
         let now = CACurrentMediaTime()
         if now - (last[name] ?? 0) < 0.05 { return }
         last[name] = now
