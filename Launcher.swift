@@ -3655,7 +3655,7 @@ final class Pilot: NSObject, SCNSceneRendererDelegate {
             }
         }
         shown = camera.simdPosition
-        if !flying, let solid = solid { fight(solid, step, moving: simd_length(stick) > 0.5) }
+        if !flying, let solid = solid { fight(solid, step, moving: hypot(stick.x, stick.y) > 0.5) }
         pain = max(0, pain - step * 1.4)
         painQuiet = max(0, painQuiet - step)
         if deadFor >= 0 {
