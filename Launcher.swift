@@ -1,4 +1,4 @@
-// Freedom v0.31: walk around levels, view textures and animated characters, all from your own game files.
+// Freedom v0.32: walk around levels, view textures and animated characters, all from your own game files.
 // ZIP/TEX/PRM/ANM layout and skinning math follows the MIT-licensed decoders in github.com/kaustubhxd/ReFreedomFighters.
 import SwiftUI
 import SceneKit
@@ -50,6 +50,7 @@ struct Level: Identifiable, Hashable {
 struct Run: Identifiable {
     let id = UUID()
     let level: Level?
+    var difficulty = 2  // 0 to 3, as picked for the profile
 }
 
 func documentsFolder() -> URL {
@@ -375,7 +376,7 @@ struct MainMenuView: View {
         }
         .fullScreenCover(item: $running) { run in
             if let level = run.level {
-                WorldView(level: level) {
+                WorldView(level: level, difficulty: run.difficulty) {
                     running = nil
                     screen = .main
                 }
@@ -648,7 +649,7 @@ struct MainMenuView: View {
         if let level = chapterLevel(chapter, in: findLevels()) {
             sounds?.play("Select_Item", 0.9)
             missing = nil
-            running = Run(level: level)
+            running = Run(level: level, difficulty: current?.difficulty ?? 2)
         } else {
             missing = "Copy the FF-C0\(chapter) level files into Scenes first."
         }
@@ -1586,7 +1587,7 @@ func closeUpParts(_ prm: [UInt8], _ chain: [Int]) throws -> [Int] {
 // MARK: - Hero
 
 struct Gun {
-    enum Kind { case sidearm, long, melee, thrown }
+    enum Kind { case sidearm, long, melee, thrown, item }
     let name: String
     let node: SCNNode
     let kind: Kind
@@ -1663,6 +1664,23 @@ final class Hero {
     }
     var node: SCNNode { model.body }
 
+    // Everything back to what you start with.
+    func restock() {
+        for (i, gun) in guns.enumerated() {
+            rounds[i] = gun.magazine
+            spares[i] = gun.spare
+        }
+        showHeld(true)
+    }
+
+    // Falls over. "progress" runs from 0 to 1.
+    func die(_ progress: Float) {
+        guard let clip = clip("Die_Backwards") ?? clip("Die_Forward") ?? clip("Die_On_Spot") else { return }
+        model.pose(clip, time: min(1, progress) * Float(clip.length))
+        showHeld(false)
+        playing = ""
+    }
+
     func add(_ gun: Gun) {
         gun.node.isHidden = true
         node.addChildNode(gun.node)
@@ -1735,7 +1753,14 @@ final class Hero {
         }
 
         let gun = guns[held]
-        if let progress = action, gun.kind == .thrown, let throwing = self.clip("Throw") {
+        if gun.kind == .item {
+            // Carried at his side; using it brings both hands in.
+            if let progress = action, let use = self.clip("UB_Get_Item") {
+                model.pose(clip, time: time, upper: use, upperTime: progress * Float(use.length))
+            } else {
+                model.pose(clip, time: time, upper: self.clip("UB_Hold_Medikit"), upperTime: 0)
+            }
+        } else if let progress = action, gun.kind == .thrown, let throwing = self.clip("Throw") {
             // Let go: the whole body crouches, jumps and throws overhand.
             model.pose(throwing, time: progress * Float(throwing.length))
         } else if let progress = action,
@@ -1849,7 +1874,12 @@ func buildHero(_ prm: [UInt8], _ anm: [UInt8], _ tex: [UInt8], _ textures: [Int:
     if parts.isEmpty { return nil }
 
     let animation = try AnimationFile(anm)
-    let clips = try animation.clips(for: first, bones: bones, rows: rows)
+    var clips = try animation.clips(for: first, bones: bones, rows: rows)
+    // His own set has no falling over, so borrow the soldiers'.
+    if !clips.contains(where: { $0.name.caseInsensitiveCompare("Die_Backwards") == .orderedSame }),
+       let fall = animation.borrow("Die_Backwards", bones: bones, rows: rows) {
+        clips.append(fall)
+    }
     let hero = Hero(CharacterModel(body: body, parts: parts, bones: bones, animation: animation,
                                    clips: clips, skipped: 0))
     // Magazine sizes and fire rates are our own numbers, not the game's.
@@ -1877,6 +1907,10 @@ func buildHero(_ prm: [UInt8], _ anm: [UInt8], _ tex: [UInt8], _ textures: [Int:
     }
     if let node = try? buildGun(prm, tex, textures, objects, "FragGrenade") {
         hero.add(Gun(name: "Grenade", node: node, kind: .thrown, magazine: 5, spare: 0, delay: 0.9, damage: 120))
+    }
+    // For a medkit, "magazine" is how many you carry. Eight, as at the start of the PC clip.
+    if let node = try? buildGun(prm, tex, textures, objects, "FirstAid_Large") {
+        hero.add(Gun(name: "Medkit", node: node, kind: .item, magazine: 8, spare: 0, delay: 0.6))
     }
     return hero
 }
@@ -1923,8 +1957,9 @@ func buildGun(_ prm: [UInt8], _ tex: [UInt8], _ textures: [Int: Texture],
               _ objects: [Placed], _ group: String) throws -> SCNNode? {
     for (number, parent) in objects.enumerated() where parent.name == group {
         let children = objects.filter { $0.parent == number }
-        guard let grip = children.first(where: { $0.name == "PosBox_Hand" }),
-              let model = children.first(where: { !$0.name.hasPrefix("PosBox") && $0.mesh > 0 }) else { continue }
+        guard let grip = children.first(where: { $0.name.lowercased() == "posbox_hand" }),
+              let model = children.first(where: { !$0.name.lowercased().hasPrefix("posbox") && $0.mesh > 0 })
+        else { continue }
 
         let toGroup = parent.rotation.transpose
         let turn = toGroup * model.rotation
@@ -2030,6 +2065,18 @@ final class Soldier {
     private var finished = false  // lying dead, nothing left to move
     var node: SCNNode { model.body }
     var alive: Bool { health > 0 }
+    var armed: Bool { gun != nil }
+    var ready: Bool { alive && looping }  // not in the middle of being hit
+
+    // What he knows about you.
+    var alert = false
+    var sees = false
+    var lookIn = Float.random(in: 0..<0.3)  // time until he looks for you again
+    var lost: Float = 0  // how long you've been out of sight
+    var wait: Float = 0  // time until he can shoot
+    var burst = 0  // shots left in this burst
+    var flashLeft: Float = 0
+    private var aiming = false
 
     init(_ model: CharacterModel, gun: SCNNode?, group: String) {
         self.model = model
@@ -2053,6 +2100,47 @@ final class Soldier {
         time = start
         looping = true
         pose()
+    }
+
+    // Turns to face the spot and brings the rifle up.
+    func aim(at target: SIMD3<Float>, _ step: Float) {
+        guard ready else { return }
+        let to = target - node.simdPosition
+        // Read the heading from the orientation: Euler angles can come back flipped.
+        let facing = node.simdOrientation.act(SIMD3<Float>(0, 0, 1))
+        let heading = atan2(facing.x, facing.z)
+        let turn = atan2(to.x, to.z) - heading
+        node.simdEulerAngles = SIMD3<Float>(0, heading + atan2(sin(turn), cos(turn)) * min(1, step * 8), 0)
+        if !aiming, let up = find(["Shoot_Pose_Rifle01", "Stand_Tense_Rifle", "Stand_Alert"]) {
+            aiming = true
+            clip = up
+            time = 0
+            pose()
+        }
+    }
+
+    // Lowers the rifle and forgets about you.
+    // Something tipped him off. He needs a moment before he can shoot.
+    func warn() {
+        if alert { return }
+        alert = true
+        wait = Float.random(in: 0.7...1.4)
+    }
+
+    func relax() {
+        lost = 0
+        alert = false
+        sees = false
+        burst = 0
+        flash(false)
+        if aiming && alive && looping {
+            aiming = false
+            stand(start: 0)
+        }
+    }
+
+    func flash(_ on: Bool) {
+        gun?.childNode(withName: "flash", recursively: false)?.isHidden = !on
     }
 
     private func pose() {
@@ -2079,6 +2167,7 @@ final class Soldier {
                 return
             }
             // Got over the hit.
+            aiming = false
             clip = find(["Stand_Alert", "Stand_Tense_Rifle", "Stand_Relaxed_Rifle"])
             looping = true
             time = 0
@@ -2116,6 +2205,10 @@ final class Soldier {
 
     func hit(_ damage: Int, bone: String, from shooter: SIMD3<Float>) {
         if !alive { return }
+        warn()
+        aiming = false
+        burst = 0
+        flash(false)
         let head = bone.contains("HEAD")
         health -= head ? damage * 3 : damage
 
@@ -2186,7 +2279,11 @@ func buildSoldiers(_ prm: [UInt8], _ anm: [UInt8], _ tex: [UInt8], _ textures: [
         }
         let (bones, rows) = try skeleton(prm, first)
         if known[first] == nil {
-            let found = try animation.clips(for: first, bones: bones, rows: rows)
+            var found = try animation.clips(for: first, bones: bones, rows: rows)
+            if !found.contains(where: { $0.name.caseInsensitiveCompare("Shoot_Pose_Rifle01") == .orderedSame }),
+               let pose = animation.borrow("Shoot_Pose_Rifle01", bones: bones, rows: rows) {
+                found.append(pose)
+            }
             known[first] = (bones, found)
         }
         guard let shared = known[first] else { continue }
@@ -2475,7 +2572,7 @@ final class Sounds {
         "Molatov_Explode3", "Flame", "Road_Left_1", "Road_Left_2", "Road_Left_3", "Road_Right_1",
         "Road_Right_2", "Road_Right_3", "Flesh_1-DR1_85-4", "Flesh_3-DR1_85-11", "Male_Argh_Slim_1",
         "Male_Grunt_2a-large", "Male_Agony_4-large", "BodyFall_1", "BodyFall_3", "Selector_On", "Select_Item", "Scroll_Item",
-        "Grenade_Land", "Exp2", "Exp3"]
+        "Grenade_Land", "Exp2", "Exp3", "FirstAid_Use_02"]
 
     init?(level: URL) {
         let folder = level.deletingLastPathComponent()
@@ -2935,7 +3032,7 @@ func levelNode(_ batch: LevelBatch, _ material: SCNMaterial) -> SCNNode {
 func weaponPictures(_ tex: [UInt8], _ textures: [Int: Texture]) -> [String: UIImage] {
     let names = ["Pistol": "BERETTA_on", "AK": "AK_on", "Shotgun": "SPAS12_on", "Revolver": "Magnum44_on",
                  "Wrench": "WRENCH_on", "Molotov": "MOLOTOW_on", "Grenade": "FRAGGRENADE_on",
-                 "Hands": "NONE_on"]
+                 "Hands": "NONE_on", "Medkit": "HealthL_on"]
     var pictures: [String: UIImage] = [:]
     for (gun, name) in names {
         guard let texture = textures.values.first(where: { $0.name == name }),
@@ -3097,6 +3194,11 @@ struct Hud: Equatable {
     var title = ""  // the ammo count under the weapon picture
     var hit = false
     var power: Float = -1  // the throw bar, -1 when not winding up
+    var health = 100
+    var pain: Float = 0  // strength of the red flash, 0 to 1
+    var dead = false
+    var lives = 0  // goes up each time you come back
+    var item = false  // holding something that isn't a weapon
 }
 
 final class Pilot: NSObject, SCNSceneRendererDelegate {
@@ -3144,6 +3246,15 @@ final class Pilot: NSObject, SCNSceneRendererDelegate {
     private var trail: Float = 0  // time until a flying bottle drops its next bit of fire
     private let smokeShape = dotPlane(30, dotImage(UIColor(white: 0.6, alpha: 0.6), UIColor(white: 0.5, alpha: 0)))
     var soldiers: [Soldier] = []
+    var difficulty = 2
+    private var health = 100
+    private var pain: Float = 0
+    private var painQuiet: Float = 0  // time until he can cry out again
+    private var deadFor: Float = -1  // seconds since you died, -1 while alive
+    private var lives = 0
+    private var grace: Float = 4  // nobody shoots for a moment after you arrive
+    private var arrived = SIMD3<Float>(0, 0, 0)  // where to come back to
+    private var lastWeapon = -1  // what to pick up again after a medkit
     private var hitLeft: Float = 0  // how long the crosshair stays red
     var hudChanged: ((Hud) -> Void)?
     private var hud = Hud()
@@ -3224,6 +3335,20 @@ final class Pilot: NSObject, SCNSceneRendererDelegate {
             padTrigger = padFire
             if pad.buttonX.isPressed { reloadPressed = true }
         }
+        if deadFor >= 0 {
+            // Nothing you press counts while you're down.
+            stick = .zero
+            jumpPressed = false
+            sneakPressed = false
+            gunPressed = false
+            picked = nil
+            fireTapped = false
+            fireHeld = false
+            reloadPressed = false
+            padFire = false
+            aimToggled = false
+            padAim = false
+        }
         if gunPressed {
             gunPressed = false
             reloading = 0
@@ -3255,8 +3380,9 @@ final class Pilot: NSObject, SCNSceneRendererDelegate {
         jumpPressed = false
 
         // Shooting
-        let gun = flying ? nil : hero?.gun
-        let aiming = gun != nil && gun?.kind != .melee && (aimToggled || padAim)
+        let gun = flying || deadFor >= 0 ? nil : hero?.gun
+        let aiming = gun != nil && gun?.kind != .melee && gun?.kind != .item && (aimToggled || padAim)
+        if let hero = hero, hero.gun?.kind != .item { lastWeapon = hero.heldIndex }
         cooldown = max(0, cooldown - step)
         armsUp = max(0, armsUp - step)
         flashLeft = max(0, flashLeft - step)
@@ -3271,7 +3397,30 @@ final class Pilot: NSObject, SCNSceneRendererDelegate {
             let pulled = fireTapped || (gun.automatic && (fireHeld || padFire))
             // Firing stops a shell-by-shell reload.
             if gun.oneByOne, fireTapped, hero.loaded > 0 { reloading = 0 }
-            if !gun.shoots {
+            if gun.kind == .item {
+                if action > 0 {
+                    action = max(0, action - step)
+                    if !struck, action <= actionLength * 0.4, hero.loaded > 0 {
+                        struck = true
+                        hero.loaded -= 1
+                        health = 100
+                        pain = 0
+                    }
+                    // Done: back to what you had before.
+                    if action == 0 {
+                        hero.select(lastWeapon)
+                        sounds?.play("Select_Item", 0.6)
+                    }
+                } else if fireTapped, cooldown == 0, hero.loaded > 0, health < 100 {
+                    actionLength = 0.5
+                    action = actionLength
+                    struck = false
+                    fireTapped = false
+                    cooldown = gun.delay
+                    sounds?.play("FirstAid_Use_02")
+                }
+                if hero.gun?.kind == .item { hero.showHeld(hero.loaded > 0) }
+            } else if !gun.shoots {
                 if action > 0 {
                     action = max(0, action - step)
                     // A swing connects about a third in; a throw leaves the hand near the end of the jump.
@@ -3348,6 +3497,7 @@ final class Pilot: NSObject, SCNSceneRendererDelegate {
         if gun == nil { charge = nil }
         burn(step)
         fly(step)
+        if shot { alarm() }
         // A tap during the short gap between shots still counts.
         if gun == nil || cooldown == 0 || shot { fireTapped = false }
         reloadPressed = false
@@ -3370,6 +3520,8 @@ final class Pilot: NSObject, SCNSceneRendererDelegate {
             jumping = false
             smoothY = feet.y
             heading = yaw + Float.pi
+            arrived = camera.simdPosition
+            calm()
         }
 
         if flying || solid == nil {
@@ -3441,6 +3593,7 @@ final class Pilot: NSObject, SCNSceneRendererDelegate {
 
                 var motion = Hero.Motion.stand
                 var rate: Float = 1
+                if deadFor >= 0 { seeHero = true }
                 if !grounded && fall < -500 {
                     motion = .fall
                 } else if jumping {
@@ -3472,8 +3625,12 @@ final class Pilot: NSObject, SCNSceneRendererDelegate {
                 }
                 let progress: Float? = reloading > 0 ? 1 - reloading / reloadLength : nil
                 let swing: Float? = action > 0 ? 1 - action / actionLength : nil
-                hero.animate(motion, step, speed: rate, aim: engaged ? pitch : nil, reload: progress, action: swing,
-                             windup: charge)
+                if deadFor >= 0 {
+                    hero.die(deadFor / 3)  // the clip is about 3 seconds long
+                } else {
+                    hero.animate(motion, step, speed: rate, aim: engaged ? pitch : nil, reload: progress,
+                                 action: swing, windup: charge)
+                }
             }
             hero?.node.isHidden = !seeHero
             camera.simdPosition = place
@@ -3498,6 +3655,26 @@ final class Pilot: NSObject, SCNSceneRendererDelegate {
             }
         }
         shown = camera.simdPosition
+        if !flying, let solid = solid { fight(solid, step, moving: simd_length(stick) > 0.5) }
+        pain = max(0, pain - step * 1.4)
+        painQuiet = max(0, painQuiet - step)
+        if deadFor >= 0 {
+            deadFor += step
+            if deadFor > 4 {
+                // Back to where you arrived, with everything refilled.
+                deadFor = -1
+                health = 100
+                pain = 0
+                lives += 1
+                reloading = 0
+                action = 0
+                charge = nil
+                hero?.restock()
+                setSneaking(false)
+                camera.simdPosition = arrived
+                shown = nil
+            }
+        }
 
         var now = Hud()
         if let gun = gun, let hero = hero {
@@ -3512,12 +3689,105 @@ final class Pilot: NSObject, SCNSceneRendererDelegate {
             // Flying, or empty hands.
             now.held = hero?.heldIndex ?? -1
         }
+        if let gun = gun, gun.kind == .item, let hero = hero {
+            now.item = true
+            now.title = String(hero.loaded)
+        }
+        now.health = health
+        now.pain = (pain * 20).rounded() / 20
+        now.dead = deadFor >= 0
+        now.lives = lives
         now.hit = hitLeft > 0
         if let held = charge { now.power = (min(1, held) * 40).rounded() / 40 }
         if now != hud {
             hud = now
             let tell = hudChanged
             DispatchQueue.main.async { tell?(now) }
+        }
+    }
+
+    // You've just arrived: everyone goes back to not knowing you're here.
+    private func calm() {
+        grace = 4
+        for soldier in soldiers { soldier.relax() }
+    }
+
+    // A shot wakes everyone near enough to hear it.
+    private func alarm() {
+        for soldier in soldiers where soldier.alive && simd_distance(soldier.node.simdPosition, feet) < 2000 {
+            soldier.warn()
+        }
+    }
+
+    // The men with rifles spot you, turn, and shoot in short bursts. No more than three at once.
+    // The ranges, timings and hit chances are our own.
+    private func fight(_ solid: Solid, _ step: Float, moving: Bool) {
+        grace = max(0, grace - step)
+        let chest = feet + SIMD3<Float>(0, sneaking ? 80 : 125, 0)
+        var ready: [(soldier: Soldier, far: Float)] = []
+        for soldier in soldiers where soldier.armed {
+            if soldier.flashLeft > 0 {
+                soldier.flashLeft -= step
+                if soldier.flashLeft <= 0 { soldier.flash(false) }
+            }
+            if !soldier.alive || deadFor >= 0 || grace > 0 {
+                if soldier.alert && deadFor >= 0 { soldier.relax() }
+                continue
+            }
+            let place = soldier.node.simdPosition
+            let far = simd_distance(place, feet)
+            soldier.lookIn -= step
+            if soldier.lookIn <= 0 {
+                soldier.lookIn = 0.3
+                let eyes = place + SIMD3<Float>(0, 140, 0)
+                let ahead = soldier.node.simdOrientation.act(SIMD3<Float>(0, 0, 1))
+                // Until something tips him off he only notices what's in front of him, or right beside him.
+                let noticed = soldier.alert || far < 400 || simd_dot(ahead, feet - place) > 0.3 * far
+                soldier.sees = far < 2800 && noticed && solid.reach(eyes, chest) >= 1
+                if soldier.sees { soldier.warn() }
+            }
+            if !soldier.alert { continue }
+            if soldier.sees {
+                soldier.lost = 0
+                soldier.aim(at: feet, step)
+                if soldier.ready { ready.append((soldier, far)) }
+            } else {
+                soldier.burst = 0
+                soldier.lost += step
+                if soldier.lost > 6 { soldier.relax() }
+            }
+        }
+        ready.sort { $0.far < $1.far }
+        for (soldier, far) in ready.prefix(3) {
+            soldier.wait -= step
+            if soldier.wait > 0 { continue }
+            if soldier.burst == 0 { soldier.burst = 3 }
+            soldier.burst -= 1
+            soldier.wait = soldier.burst > 0 ? 0.13 : Float.random(in: 1.2...2.2)
+            soldier.flash(true)
+            soldier.flashLeft = 0.06
+            sounds?.play("GunAK2K_Shot", loudness(soldier.node.simdPosition) * 0.6)
+            var chance = max(0.08, 0.45 - far / 6000)
+            if moving { chance *= 0.65 }
+            if sneaking { chance *= 0.8 }
+            if Float.random(in: 0..<1) < chance { wound() }
+            if deadFor >= 0 { return }
+        }
+    }
+
+    private func wound() {
+        // 7 is what one hit takes in the PC clip; the other levels are our own.
+        health = max(0, health - [4, 5, 7, 10][max(0, min(3, difficulty))])
+        pain = 1
+        if health == 0 {
+            deadFor = 0
+            action = 0
+            charge = nil
+            // Chris's own lines are in the streams file, so these come from the level's sound bank.
+            sounds?.play("Male_Agony_4-large")
+        } else if painQuiet == 0 {
+            painQuiet = 0.9
+            sounds?.play(Bool.random() ? "Male_Argh_Slim_1" : "Male_Grunt_2a-large", 0.8)
         }
     }
 
@@ -3917,6 +4187,10 @@ final class WeaponWheel: UIView {
     private let count = UILabel(frame: CGRect(x: 0, y: 0, width: 80, height: 24))
     private(set) var lit: Int?
 
+    func setIcon(_ place: Int, _ image: UIImage?) {
+        if place < pictures.count { pictures[place].image = image }
+    }
+
     override init(frame: CGRect) {
         super.init(frame: CGRect(x: 0, y: 0, width: 280, height: 280))
         isUserInteractionEnabled = false
@@ -3997,8 +4271,59 @@ final class FlyView: SCNView {
     private let powerBar = UIView(frame: CGRect(x: 0, y: 0, width: 80, height: 8))
     private let powerFill = UIView(frame: CGRect(x: 1, y: 1, width: 0, height: 6))
     private var armed = false
+    private var swipeFrom: CGPoint?  // where the finger was when the wrench lit up
+    private var swiped = false
+    private var lives = 0
+    private let healthBack = UIView(frame: CGRect(x: 0, y: 0, width: 150, height: 44))
+    private let healthFill = UIView(frame: CGRect(x: 3, y: 3, width: 144, height: 8))
+    private let redness = UIView()
+    private let deathNote = UILabel()
+
+    // The top left of the PC screen: health, an empty second bar and four circles.
+    private func addHealth() {
+        redness.backgroundColor = .red
+        redness.alpha = 0
+        redness.isUserInteractionEnabled = false
+        addSubview(redness)
+        healthBack.isUserInteractionEnabled = false
+        for (y, height) in [(CGFloat(0), CGFloat(14)), (17, 12)] {
+            let frame = UIView(frame: CGRect(x: 0, y: y, width: 150, height: height))
+            frame.layer.borderWidth = 1.5
+            frame.layer.borderColor = UIColor(white: 1, alpha: 0.5).cgColor
+            frame.layer.cornerRadius = 3
+            frame.backgroundColor = UIColor(white: 0, alpha: 0.3)
+            healthBack.addSubview(frame)
+        }
+        for i in 0..<4 {
+            let circle = UIView(frame: CGRect(x: CGFloat(i) * 15, y: 32, width: 13, height: 13))
+            circle.layer.cornerRadius = 6.5
+            circle.layer.borderWidth = 1.5
+            circle.layer.borderColor = UIColor(white: 1, alpha: 0.5).cgColor
+            healthBack.addSubview(circle)
+        }
+        healthFill.backgroundColor = .green
+        healthBack.addSubview(healthFill)
+        addSubview(healthBack)
+        deathNote.text = "YOU DIED"
+        deathNote.textColor = .white
+        deathNote.font = .boldSystemFont(ofSize: 40)
+        deathNote.sizeToFit()
+        deathNote.isHidden = true
+        addSubview(deathNote)
+    }
+
+    private func showHealth(_ hud: Hud) {
+        let part = CGFloat(max(0, min(100, hud.health))) / 100
+        healthFill.frame.size.width = 144 * part
+        // Green when full, yellow a bit over half, then towards red.
+        let hue = part > 0.6 ? 0.165 + (part - 0.6) / 0.4 * 0.168 : max(0, (part - 0.15) / 0.45 * 0.165)
+        healthFill.backgroundColor = UIColor(hue: hue, saturation: 1, brightness: 1, alpha: 1)
+        redness.alpha = hud.dead ? 0.55 : CGFloat(hud.pain) * 0.55
+        deathNote.isHidden = !hud.dead
+    }
 
     func addControls() {
+        addHealth()
         for (circle, fill) in [(ring, 0.12), (knob, 0.45)] {
             circle.layer.cornerRadius = circle.bounds.width / 2
             circle.backgroundColor = UIColor(white: 1, alpha: CGFloat(fill))
@@ -4041,13 +4366,11 @@ final class FlyView: SCNView {
         let guns = pilot.hero?.guns ?? []
         // The game's pictures; a level without them gets a drawing of the model.
         icons = guns.map { pilot.hero?.icons[$0.name] ?? weaponIcon($0.node) }
-        // Places as in the game: shotgun on top, then wrench, Molotov, (medkit), revolver.
+        // Places as in the game: shotgun on top, then wrench, Molotov, medkit, revolver.
         // The game lets you carry one long gun. Here the AK and pistol get the spare places to test.
-        let places: [String?] = ["Shotgun", "Wrench", "Molotov", "Hands", "Revolver", "Pistol", "Grenade", "AK"]
-        slots = places.map { name -> Int? in
-            if name == "Hands" { return -1 }
-            return guns.firstIndex { $0.name == name }
-        }
+        // Empty hands are our own extra: swipe right on the wrench.
+        let places = ["Shotgun", "Wrench", "Molotov", "Medkit", "Revolver", "Pistol", "Grenade", "AK"]
+        slots = places.map { name -> Int? in guns.firstIndex { $0.name == name } }
         wheel.setIcons(slots.map { slot -> UIImage? in
             guard let slot = slot else { return nil }
             return icon(slot)
@@ -4102,7 +4425,12 @@ final class FlyView: SCNView {
         pilot.hudChanged = { [weak self] hud in
             guard let self = self else { return }
             self.latest = hud
+            if hud.lives != self.lives {
+                self.lives = hud.lives
+                self.seen = [:]
+            }
             if hud.armed { self.seen[hud.held] = hud.rounds }
+            self.showHealth(hud)
             self.gunAmmo.text = hud.title
             self.gunIcon.image = self.icon(hud.held)
             self.aimButton.backgroundColor = hud.aiming ? UIColor.systemBlue : UIColor(white: 0, alpha: 0.35)
@@ -4151,6 +4479,10 @@ final class FlyView: SCNView {
     private func openWheel() {
         guard !gunButton.isHidden else { return }
         wheel.isHidden = false
+        swipeFrom = nil
+        swiped = false
+        // With empty hands, the wrench's place shows the hands.
+        setWrenchPlace(latest.held == -1)
         pilot.sounds?.play("Selector_On")
         light(slots.firstIndex { $0 == latest.held })
     }
@@ -4161,6 +4493,26 @@ final class FlyView: SCNView {
         let place = (Int((turn * 8).rounded()) + 8) % 8
         if place != wheel.lit { pilot.sounds?.play("Scroll_Item") }
         light(place)
+        // Keep going right from the wrench to swap it for empty hands, or back.
+        if place != 1 {
+            swipeFrom = nil
+        } else if let from = swipeFrom, abs(y - from.y) <= 20, x >= from.x {
+            if !swiped, x - from.x > 34 {
+                swiped = true
+                setWrenchPlace(slots[1] != -1)
+                pilot.sounds?.play("Scroll_Item")
+                light(place)
+            }
+        } else {
+            // Start measuring again if the finger moved up, down or back.
+            swipeFrom = CGPoint(x: x, y: y)
+        }
+    }
+
+    private func setWrenchPlace(_ hands: Bool) {
+        let wrench = pilot.hero?.guns.firstIndex { $0.name == "Wrench" }
+        slots[1] = hands ? -1 : wrench
+        wheel.setIcon(1, slots[1].flatMap { icon($0) })
     }
 
     private func light(_ place: Int?) {
@@ -4200,7 +4552,11 @@ final class FlyView: SCNView {
 
     private func refreshGunButtons() {
         for view in [fireButton, aimButton, reloadButton, crosshair] as [UIView] {
-            view.isHidden = !armed || !showButtons
+            view.isHidden = !armed || !showButtons || latest.dead
+        }
+        if latest.item {
+            aimButton.isHidden = true
+            reloadButton.isHidden = true
         }
         if fireButton.isHidden { pilot.fireHeld = false }
     }
@@ -4227,6 +4583,10 @@ final class FlyView: SCNView {
         crosshair.center = CGPoint(x: bounds.midX, y: bounds.midY)
         powerBar.center = CGPoint(x: bounds.midX, y: bounds.height * 0.86)
         wheel.center = CGPoint(x: bounds.midX, y: bounds.midY)
+        // Under the Back and Teleport buttons.
+        healthBack.frame.origin = CGPoint(x: safeAreaInsets.left + 16, y: safeAreaInsets.top + 52)
+        redness.frame = bounds
+        deathNote.center = CGPoint(x: bounds.midX, y: bounds.height * 0.35)
         if moveTouch == nil { restStick() }
     }
 
@@ -4302,6 +4662,7 @@ struct FlySceneView: UIViewRepresentable {
     let walkSpeed: Float
     let flying: Bool
     let thirdPerson: Bool
+    let difficulty: Int
 
     func makeUIView(context: Context) -> FlyView {
         let view = FlyView(frame: .zero)
@@ -4316,6 +4677,7 @@ struct FlySceneView: UIViewRepresentable {
         world.scene.rootNode.addChildNode(marks)
         view.pilot.marks = marks
         view.pilot.soldiers = world.soldiers
+        view.pilot.difficulty = difficulty
         view.delegate = view.pilot
         view.rendersContinuously = true
         view.isPlaying = true
@@ -4334,6 +4696,7 @@ struct FlySceneView: UIViewRepresentable {
 
 struct WorldView: View {
     let level: Level
+    var difficulty = 2
     let close: () -> Void
     @State private var world: LevelWorld?
     @State private var message = "Loading level..."
@@ -4349,7 +4712,7 @@ struct WorldView: View {
                 FlySceneView(world: world, showFPS: showFPS,
                              flySpeed: Float(launchNumber("-flyspeed", in: args) ?? 600),
                              walkSpeed: Float(launchNumber("-walkspeed", in: args) ?? 400),
-                             flying: flying, thirdPerson: thirdPerson)
+                             flying: flying, thirdPerson: thirdPerson, difficulty: difficulty)
                     .ignoresSafeArea()
             } else {
                 Text(message).foregroundColor(.white).frame(maxHeight: .infinity).padding()
